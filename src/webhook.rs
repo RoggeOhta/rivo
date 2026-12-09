@@ -39,6 +39,7 @@ pub fn sign_webhook_payload_multi(secrets: &[String], timestamp: i64, body: &str
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_webhook_dispatcher(
+    network: crate::domain::Network,
     storage: Storage,
     http: Client,
     webhook_secrets: Vec<String>,
@@ -50,7 +51,7 @@ pub async fn run_webhook_dispatcher(
     wakeup: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    info!("webhook outbox dispatcher started");
+    info!(network = %network, "webhook outbox dispatcher started");
 
     loop {
         if *shutdown.borrow() {
@@ -58,7 +59,7 @@ pub async fn run_webhook_dispatcher(
             break;
         }
         let now = Utc::now().timestamp();
-        let due = match storage.fetch_due_webhooks(now, 20).await {
+        let due = match storage.claim_due_webhooks(network, now, 20, 60).await {
             Ok(items) => items,
             Err(e) => {
                 warn!(error = %e, "failed to fetch due webhooks");
@@ -154,7 +155,10 @@ async fn deliver_one(
         .await
         {
             Ok(()) => {
-                if let Err(e) = storage.mark_webhook_delivered(&item.id, now).await {
+                if let Err(e) = storage
+                    .mark_webhook_delivered_leased(&item.id, item.lease_token.as_deref(), now)
+                    .await
+                {
                     warn!(outbox_id = %item.id, error = %e, "failed to mark epay notify delivered");
                 } else {
                     info!(outbox_id = %item.id, url = %safe_url, "epay notify delivered");
@@ -189,7 +193,10 @@ async fn deliver_one(
 
     match res {
         Ok(resp) if resp.status().is_success() => {
-            if let Err(e) = storage.mark_webhook_delivered(&item.id, now).await {
+            if let Err(e) = storage
+                .mark_webhook_delivered_leased(&item.id, item.lease_token.as_deref(), now)
+                .await
+            {
                 warn!(outbox_id = %item.id, error = %e, "failed to mark webhook delivered");
             } else {
                 info!(outbox_id = %item.id, event = %item.event_type, url = %safe_url, "webhook delivered");
@@ -227,9 +234,10 @@ async fn schedule_retry(
         "webhook delivery failed"
     );
 
-    if let Err(e) = storage
-        .mark_webhook_retry(
+    let updated = match storage
+        .mark_webhook_retry_leased(
             &item.id,
+            item.lease_token.as_deref(),
             next_attempts,
             next_retry_at,
             dead_letter,
@@ -238,10 +246,14 @@ async fn schedule_retry(
         )
         .await
     {
-        warn!(outbox_id = %item.id, error = %e, "failed to update webhook retry state");
-    }
+        Ok(u) => u,
+        Err(e) => {
+            warn!(outbox_id = %item.id, error = %e, "failed to update webhook retry state");
+            false
+        }
+    };
 
-    if dead_letter {
+    if dead_letter && updated {
         let entity_id = item
             .invoice_id
             .as_deref()

@@ -167,10 +167,15 @@ pub async fn resolve_and_validate_webhook_url(
         });
     }
 
-    // Resolve DNS once and ensure EVERY returned IP is globally routable
-    let addrs = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|e| format!("failed to resolve webhook host '{host}': {e}"))?;
+    // Resolve DNS once with a hard 5s timeout (prevents lame DNS domains from stalling the webhook
+    // batch past its 60s lease TTL) and ensure EVERY returned IP is globally routable.
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| format!("DNS resolution timed out for webhook host '{host}'"))?
+    .map_err(|e| format!("failed to resolve webhook host '{host}': {e}"))?;
 
     let mut validated = Vec::new();
     for sock in addrs {
@@ -259,7 +264,26 @@ pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Normalizes an IP address into a rate-limit/SSE bucket key:
+/// IPv4 addresses use their canonical `/32` form, while IPv6 addresses are normalized to `/64`
+/// so attackers with a standard residential/VPS `/64` allocation cannot rotate `2^64` addresses
+/// to bypass auth brute-force lockout, rate limits, or per-IP SSE connection caps.
+pub fn rate_limit_ip_key(ip: IpAddr) -> String {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let mut segs = v6.segments();
+            segs[4] = 0;
+            segs[5] = 0;
+            segs[6] = 0;
+            segs[7] = 0;
+            format!("{}/64", Ipv6Addr::from(segs))
+        }
+    }
+}
+
 /// Validates an IP literal or CIDR subnet string (e.g. `127.0.0.1`, `::1`, `10.0.0.0/8`, `fd00::/8`).
+/// Rejects catch-all `/0` prefixes (`0.0.0.0/0`, `::/0`) so wildcard proxy trust cannot slip past mainnet guards.
 pub fn is_valid_ip_or_cidr(entry: &str) -> bool {
     let trimmed = entry.trim();
     if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
@@ -269,9 +293,18 @@ pub fn is_valid_ip_or_cidr(entry: &str) -> bool {
         let Ok(prefix) = prefix_part.trim().parse::<u8>() else {
             return false;
         };
-        match canonical_ip(ip) {
+        if prefix == 0 {
+            return false;
+        }
+        match ip {
             IpAddr::V4(_) => prefix <= 32,
-            IpAddr::V6(_) => prefix <= 128,
+            IpAddr::V6(v6) => {
+                if v6.to_ipv4_mapped().is_some() {
+                    (97..=128).contains(&prefix)
+                } else {
+                    prefix <= 128
+                }
+            }
         }
     } else {
         trimmed.parse::<IpAddr>().is_ok()
@@ -279,7 +312,7 @@ pub fn is_valid_ip_or_cidr(entry: &str) -> bool {
 }
 
 /// Returns true if `ip` matches a trusted proxy entry (exact canonical IP or CIDR prefix).
-/// Never treats `"*"` as matching so misconfigured wildcards cannot enable header spoofing.
+/// Never treats `"*"` or `/0` catch-all CIDRs as matching so misconfigured wildcards cannot enable header spoofing.
 pub fn ip_matches_trusted_proxy(ip: IpAddr, entry: &str) -> bool {
     let target = canonical_ip(ip);
     let trimmed = entry.trim();
@@ -287,24 +320,32 @@ pub fn ip_matches_trusted_proxy(ip: IpAddr, entry: &str) -> bool {
         let Ok(net_ip) = ip_part.trim().parse::<IpAddr>() else {
             return false;
         };
-        let Ok(prefix) = prefix_part.trim().parse::<u8>() else {
+        let Ok(raw_prefix) = prefix_part.trim().parse::<u8>() else {
             return false;
         };
-        match (target, canonical_ip(net_ip)) {
-            (IpAddr::V4(t), IpAddr::V4(n)) if prefix <= 32 => {
-                let mask = if prefix == 0 {
-                    0u32
+        if raw_prefix == 0 {
+            return false;
+        }
+        let (canon_net, prefix) = match net_ip {
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    if raw_prefix <= 96 || raw_prefix > 128 {
+                        return false;
+                    }
+                    (IpAddr::V4(v4), raw_prefix - 96)
                 } else {
-                    !0u32 << (32 - prefix)
-                };
+                    (IpAddr::V6(v6), raw_prefix)
+                }
+            }
+            IpAddr::V4(v4) => (IpAddr::V4(v4), raw_prefix),
+        };
+        match (target, canon_net) {
+            (IpAddr::V4(t), IpAddr::V4(n)) if (1..=32).contains(&prefix) => {
+                let mask = !0u32 << (32 - prefix);
                 (u32::from(t) & mask) == (u32::from(n) & mask)
             }
-            (IpAddr::V6(t), IpAddr::V6(n)) if prefix <= 128 => {
-                let mask = if prefix == 0 {
-                    0u128
-                } else {
-                    !0u128 << (128 - prefix)
-                };
+            (IpAddr::V6(t), IpAddr::V6(n)) if (1..=128).contains(&prefix) => {
+                let mask = !0u128 << (128 - prefix);
                 (u128::from(t) & mask) == (u128::from(n) & mask)
             }
             _ => false,
@@ -375,33 +416,50 @@ struct RateLimiterState {
 }
 
 /// Lightweight in-memory sliding-window rate limiter keyed by bucket (e.g. client IP or API key).
-/// Strictly bounded in memory (`MAX_RATE_LIMIT_BUCKETS`) and amortized O(1) prune cost.
+/// Strictly bounded in memory (`MAX_RATE_LIMIT_BUCKETS`) with an isolated public IP bucket pool
+/// so unauthenticated flooding can never evict authenticated merchant buckets or contend on their lock.
 #[derive(Clone)]
 pub struct RateLimiter {
     max_per_window: u32,
     window: Duration,
     state: Arc<Mutex<RateLimiterState>>,
+    public_state: Arc<Mutex<RateLimiterState>>,
 }
 
 impl RateLimiter {
     pub fn new(max_per_minute: u32) -> Self {
+        let now = Instant::now();
         Self {
             max_per_window: max_per_minute,
             window: Duration::from_secs(60),
             state: Arc::new(Mutex::new(RateLimiterState {
                 buckets: HashMap::new(),
-                last_prune: Instant::now(),
+                last_prune: now,
+            })),
+            public_state: Arc::new(Mutex::new(RateLimiterState {
+                buckets: HashMap::new(),
+                last_prune: now,
             })),
         }
     }
 
     /// Returns Ok(()) if permitted, or Err(retry_after_secs) if rate-limited.
     pub fn check(&self, key: &str) -> Result<(), u64> {
+        self.check_in(&self.state, key)
+    }
+
+    /// Isolated check for unauthenticated public IP endpoints (e.g. `checkout_select`, `epay_query`).
+    pub fn check_public(&self, key: &str) -> Result<(), u64> {
+        self.check_in(&self.public_state, key)
+    }
+
+    fn check_in(&self, pool: &Mutex<RateLimiterState>, key: &str) -> Result<(), u64> {
         if self.max_per_window == 0 {
             return Ok(());
         }
         let now = Instant::now();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let max_cap = self.max_per_window as usize;
 
         // Throttled sweep prevents O(N^2) CPU starvation when >2048 distinct keys are active
         if st.buckets.len() > 2048
@@ -421,16 +479,41 @@ impl RateLimiter {
             });
         }
 
-        // Hard memory ceiling: if a new key arrives while at capacity, evict the oldest idle bucket
+        // Hard memory ceiling: NEVER evict an actively locked-out bucket ahead of non-locked buckets
+        // (eliminates lockout eviction priority inversion), and throttle capacity pruning to >=1s so
+        // flooding >8192 keys cannot cause unthrottled O(N) per-request Mutex starvation.
         if !st.buckets.contains_key(key)
             && st.buckets.len() >= MAX_RATE_LIMIT_BUCKETS
-            && let Some(evict_key) = st
+            && now.duration_since(st.last_prune) >= Duration::from_secs(1)
+        {
+            let window = self.window;
+            st.last_prune = now;
+            st.buckets.retain(|_, q| {
+                while let Some(&front) = q.front() {
+                    if now.duration_since(front) >= window {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+        }
+        if !st.buckets.contains_key(key) && st.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+            // Evict the lowest-hit (e.g. 1-failure) oldest non-locked bucket first so 19-failure
+            // brute-force buckets cannot be reset to 0 ahead of fresh 1-hit probes.
+            if let Some(evict_key) = st
                 .buckets
                 .iter()
-                .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                .filter(|(_, q)| q.len() < max_cap)
+                .min_by_key(|(_, q)| (q.len(), q.back().copied().unwrap_or(now)))
                 .map(|(k, _)| k.clone())
-        {
-            st.buckets.remove(&evict_key);
+            {
+                st.buckets.remove(&evict_key);
+            } else {
+                // All MAX_RATE_LIMIT_BUCKETS buckets are actively locked out: fail closed!
+                return Err(1);
+            }
         }
 
         let queue = st.buckets.entry(key.to_string()).or_default();
@@ -442,7 +525,7 @@ impl RateLimiter {
             }
         }
 
-        if queue.len() >= self.max_per_window as usize {
+        if queue.len() >= max_cap {
             let retry_after = queue
                 .front()
                 .map(|&front| {
@@ -460,13 +543,39 @@ impl RateLimiter {
     }
 
     /// Read-only check whether `key` has already reached the window limit (used for auth brute-force lockout).
+    /// Fails closed (`Some(1)`) when the table is completely saturated with locked-out buckets so an
+    /// attacker filling all `MAX_RATE_LIMIT_BUCKETS` slots cannot obtain unlimited unthrottled guesses.
     pub fn is_limited(&self, key: &str) -> Option<u64> {
         if self.max_per_window == 0 {
             return None;
         }
         let now = Instant::now();
+        let max_cap = self.max_per_window as usize;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = st.buckets.get_mut(key)?;
+        let Some(queue) = st.buckets.get_mut(key) else {
+            if st.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+                if now.duration_since(st.last_prune) >= Duration::from_secs(1) {
+                    let window = self.window;
+                    st.last_prune = now;
+                    st.buckets.retain(|_, q| {
+                        while let Some(&front) = q.front() {
+                            if now.duration_since(front) >= window {
+                                q.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        !q.is_empty()
+                    });
+                }
+                if st.buckets.len() >= MAX_RATE_LIMIT_BUCKETS
+                    && st.buckets.values().all(|q| q.len() >= max_cap)
+                {
+                    return Some(1);
+                }
+            }
+            return None;
+        };
         while let Some(&front) = queue.front() {
             if now.duration_since(front) >= self.window {
                 queue.pop_front();
@@ -474,7 +583,7 @@ impl RateLimiter {
                 break;
             }
         }
-        if queue.len() >= self.max_per_window as usize {
+        if queue.len() >= max_cap {
             let retry_after = queue
                 .front()
                 .map(|&front| {
@@ -725,8 +834,27 @@ mod tests {
 
         assert!(is_valid_ip_or_cidr("172.16.0.0/12"));
         assert!(is_valid_ip_or_cidr("::1/128"));
+        assert!(is_valid_ip_or_cidr("::ffff:10.0.0.0/104"));
         assert!(!is_valid_ip_or_cidr("127.0.0.1/33"));
+        assert!(!is_valid_ip_or_cidr("0.0.0.0/0"));
+        assert!(!is_valid_ip_or_cidr("::/0"));
         assert!(!is_valid_ip_or_cidr("*"));
+
+        // IPv4-mapped IPv6 CIDR matches native IPv4 peer, while /0 never matches
+        assert!(ip_matches_trusted_proxy(
+            IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+            "::ffff:10.0.0.0/104"
+        ));
+        assert!(!ip_matches_trusted_proxy(
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            "0.0.0.0/0"
+        ));
+
+        // IPv6 addresses collapse to /64 prefix for rate limiting
+        assert_eq!(
+            rate_limit_ip_key("2001:db8:abcd:12::1".parse().unwrap()),
+            rate_limit_ip_key("2001:db8:abcd:12:ffff::9999".parse().unwrap())
+        );
     }
 
     #[test]
@@ -736,6 +864,10 @@ mod tests {
         assert!(rl.check("merchant-a").is_ok());
         assert!(rl.check("merchant-a").is_err());
         assert!(rl.check("merchant-b").is_ok());
+        // Public pool is physically isolated from authenticated pool
+        assert!(rl.check_public("merchant-a").is_ok());
+        assert!(rl.check_public("merchant-a").is_ok());
+        assert!(rl.check_public("merchant-a").is_err());
     }
 
     #[test]

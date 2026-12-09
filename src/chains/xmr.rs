@@ -97,7 +97,8 @@ impl XmrAdapter {
             .unwrap_or(false);
         let ok = match self.network {
             Network::Mainnet => is_mainnet && !is_stagenet && !is_testnet,
-            Network::Testnet => (is_stagenet || is_testnet) && !is_mainnet,
+            // `XmrViewKeys::derive_subaddress` uses Stagenet prefixes (24/36, '5'/'7'); reject testnet daemons
+            Network::Testnet => is_stagenet && !is_mainnet && !is_testnet,
         };
         if !ok {
             return Err(format!(
@@ -167,7 +168,18 @@ impl XmrAdapter {
             match self.http.post(&url).json(&body).send().await {
                 Ok(resp) => match resp.error_for_status() {
                     Ok(ok) => match ok.json::<Value>().await {
-                        Ok(val) => return Ok(val),
+                        Ok(val) => {
+                            // Restricted monerod nodes return HTTP 200 with {"status": "Too many transactions requested"} or "BUSY"
+                            match val.get("status").and_then(Value::as_str) {
+                                Some("OK") => return Ok(val),
+                                Some(other) => {
+                                    last_err = format!("monerod {endpoint} non-OK status: {other}");
+                                }
+                                None => {
+                                    last_err = format!("monerod {endpoint} missing status field");
+                                }
+                            }
+                        }
                         Err(e) => last_err = e.to_string(),
                     },
                     Err(e) => last_err = e.to_string(),
@@ -217,7 +229,7 @@ impl XmrAdapter {
         let parsed_txs = if tx_hashes.is_empty() {
             Vec::new()
         } else {
-            self.fetch_and_parse_txs(&tx_hashes).await?
+            self.fetch_and_parse_txs(&tx_hashes, height).await?
         };
 
         if cacheable {
@@ -235,33 +247,80 @@ impl XmrAdapter {
         Ok(parsed_txs)
     }
 
-    async fn fetch_and_parse_txs(&self, hashes: &[String]) -> Result<Vec<CachedTx>, ChainError> {
-        let raw = self
-            .daemon_post(
-                "/get_transactions",
-                json!({
-                    "txs_hashes": hashes,
-                    "decode_as_json": true,
-                }),
-            )
-            .await?;
+    async fn fetch_and_parse_txs(
+        &self,
+        hashes: &[String],
+        expected_height: u64,
+    ) -> Result<Vec<CachedTx>, ChainError> {
+        // Restricted monerod RPC enforces RESTRICTED_TRANSACTIONS_COUNT = 100; chunk at 50 to prevent
+        // HTTP 200 "Too many transactions requested" silent block loss and block_cache poisoning.
+        const MAX_XMR_TX_BATCH: usize = 50;
+        let mut out = Vec::with_capacity(hashes.len());
+        for chunk in hashes.chunks(MAX_XMR_TX_BATCH) {
+            let raw = self
+                .daemon_post(
+                    "/get_transactions",
+                    json!({
+                        "txs_hashes": chunk,
+                        "decode_as_json": true,
+                    }),
+                )
+                .await?;
 
-        let txs = raw
-            .get("txs")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            if let Some(missed) = raw.get("missed_tx").and_then(Value::as_array)
+                && !missed.is_empty()
+            {
+                return Err(ChainError::Transient(format!(
+                    "monerod /get_transactions missed {} transactions",
+                    missed.len()
+                )));
+            }
 
-        let mut out = Vec::with_capacity(txs.len());
-        for entry in txs {
-            let Some(tx_hash) = entry.get("tx_hash").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(as_json) = entry.get("as_json").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(cached) = parse_monero_tx_json(tx_hash, as_json) {
-                out.push(cached);
+            let txs = raw
+                .get("txs")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    ChainError::Transient("monerod /get_transactions missing txs array".into())
+                })?;
+
+            if txs.len() != chunk.len() {
+                return Err(ChainError::Transient(format!(
+                    "monerod /get_transactions returned {} txs for {} requested hashes",
+                    txs.len(),
+                    chunk.len()
+                )));
+            }
+
+            for entry in txs {
+                // Verify each transaction actually belongs to `expected_height` and is neither in txpool
+                // nor flagged as a double-spend (guards against reorg/failover split between get_block & get_transactions).
+                if entry
+                    .get("in_pool")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || entry
+                        .get("double_spend_seen")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                {
+                    return Err(ChainError::Transient(format!(
+                        "monerod returned in_pool or double-spent tx for block {expected_height}"
+                    )));
+                }
+                if entry.get("block_height").and_then(Value::as_u64) != Some(expected_height) {
+                    return Err(ChainError::Transient(format!(
+                        "monerod tx block_height mismatch for requested block {expected_height}"
+                    )));
+                }
+                let Some(tx_hash) = entry.get("tx_hash").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(as_json) = entry.get("as_json").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(cached) = parse_monero_tx_json(tx_hash, as_json) {
+                    out.push(cached);
+                }
             }
         }
         Ok(out)
@@ -277,6 +336,13 @@ impl XmrAdapter {
         };
         let mut out = Vec::new();
         for entry in txs {
+            if entry
+                .get("double_spend_seen")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let Some(tx_hash) = entry.get("id_hash").and_then(Value::as_str) else {
                 continue;
             };

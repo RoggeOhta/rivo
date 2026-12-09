@@ -730,9 +730,6 @@ pub async fn sign_and_broadcast_tron(
             "refusing self-transfer on TRON: sender == destination ({from_address})"
         )));
     }
-    let amount_u64 = u64::try_from(intent.amount_atomic.0)
-        .map_err(|_| SignerError::Permanent("TRON amount exceeds u64".into()))?;
-
     let (mut unsigned_tx, trc20_param) = if let Some(ref contract) = intent.contract {
         let bal = get_trc20_balance(http, api_urls, api_key, contract, &from_address).await?;
         if bal < intent.amount_atomic.0 {
@@ -775,6 +772,9 @@ pub async fn sign_and_broadcast_tron(
             .ok_or_else(|| SignerError::Transient("missing transaction in TRON response".into()))?;
         (tx_obj, Some(param))
     } else {
+        // Native TRX protobuf `TransferContract.amount` is signed int64 (sun)
+        let amount_i64 = i64::try_from(intent.amount_atomic.0)
+            .map_err(|_| SignerError::Permanent("native TRX amount exceeds i64".into()))?;
         let trx_bal = get_trx_balance(http, api_urls, api_key, &from_address).await?;
         if trx_bal < intent.amount_atomic.0 {
             return Err(SignerError::Permanent(format!(
@@ -790,7 +790,7 @@ pub async fn sign_and_broadcast_tron(
             json!({
                 "owner_address": from_address,
                 "to_address": intent.to_address,
-                "amount": amount_u64,
+                "amount": amount_i64,
                 "visible": true,
             }),
         )
@@ -874,8 +874,8 @@ pub async fn sign_and_broadcast_tron(
                 broadcasted: true,
             });
         }
-        // Sleep briefly and probe chain by deterministic txID before declaring Permanent failure
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // Sleep 4s (covering TRON's 3s block interval) and probe by deterministic txID before deciding
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         if let Ok(found) = tron_post(
             http,
             api_urls,
@@ -899,12 +899,24 @@ pub async fn sign_and_broadcast_tron(
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .unwrap_or_else(|| msg_hex.to_string());
-        // If we failed over to a backup endpoint (idx > 0), endpoint 0 may have accepted the tx before timing out!
-        // Never return Permanent on failover so LocalSpendLedger keeps payout_id locked and prevents double-spend.
-        if used_endpoint_idx > 0 {
+        // Only classify explicitly pre-execution rejections on endpoint 0 as Permanent.
+        // Failover (`used_endpoint_idx > 0`) or ambiguous/transient codes (`SERVER_BUSY`,
+        // `CONNECTION_ERROR`, `OTHER_ERROR`, `BANDWITH_ERROR`, etc.) MUST return BroadcastUncertain
+        // so LocalSpendLedger never aborts a potentially-mined transaction.
+        let definitive_pre_exec = used_endpoint_idx == 0
+            && matches!(
+                code,
+                "SIGERROR"
+                    | "CONTRACT_VALIDATE_ERROR"
+                    | "VALIDATE_SIGNATURE_ERROR"
+                    | "TAPOS_ERROR"
+                    | "TRANSACTION_EXPIRATION_ERROR"
+                    | "CONTRACT_EXE_ERROR"
+            );
+        if !definitive_pre_exec {
             return Err(SignerError::BroadcastUncertain {
                 tx_hash: tx_id,
-                message: format!("TRON failover broadcast rejected ({code}): {msg}"),
+                message: format!("TRON broadcast uncertain/rejected ({code}): {msg}"),
             });
         }
         return Err(SignerError::Permanent(format!(

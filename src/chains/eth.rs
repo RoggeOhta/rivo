@@ -63,12 +63,12 @@ impl EvmAdapter {
 
     fn default_block_timing_ms(&self) -> (u64, u64) {
         let (def_ms, def_max) = match self.chain {
-            Chain::Eth => (12_000, 7_500),
-            Chain::Bsc => (1_000, 36_000),
-            Chain::Base => (2_000, 16_000),
-            Chain::Polygon => (2_000, 16_000),
-            Chain::Arbitrum => (250, 60_000),
-            _ => (12_000, 7_500),
+            Chain::Eth => (12_000, 10_000),
+            Chain::Bsc => (750, 60_000),
+            Chain::Base => (2_000, 48_000),
+            Chain::Polygon => (2_000, 48_000),
+            Chain::Arbitrum => (250, 120_000),
+            _ => (12_000, 10_000),
         };
         (
             self.cfg
@@ -352,9 +352,18 @@ impl ChainAdapter for EvmAdapter {
         &self,
         invoices: &[Invoice],
     ) -> Result<HashMap<String, Vec<ObservedTransfer>>, ChainError> {
+        let (obs, _) = self.check_invoices_checked(invoices).await?;
+        Ok(obs)
+    }
+
+    async fn check_invoices_checked(
+        &self,
+        invoices: &[Invoice],
+    ) -> Result<(HashMap<String, Vec<ObservedTransfer>>, HashSet<String>), ChainError> {
         let mut results: HashMap<String, Vec<ObservedTransfer>> = HashMap::new();
+        let mut incomplete_ids: HashSet<String> = HashSet::new();
         if invoices.is_empty() {
-            return Ok(results);
+            return Ok((results, incomplete_ids));
         }
 
         let tip = self.block_number().await?;
@@ -394,7 +403,10 @@ impl ChainAdapter for EvmAdapter {
 
             let (block_ms, max_lookback) = self.default_block_timing_ms();
             let age_ms = (now_ts.saturating_sub(oldest_created).max(0) as u64).saturating_mul(1_000);
-            let needed_blocks = ((age_ms / block_ms) + 20).clamp(64, max_lookback);
+            // Add 25% safety margin + 32 blocks so faster-than-nominal block cadence never causes
+            // confirmed partial deposits to drift past `scan_start` and trigger false reorgs.
+            let needed_blocks = ((age_ms.saturating_mul(5) / (block_ms.saturating_mul(4))) + 32)
+                .clamp(64, max_lookback);
             let scan_start = tip.saturating_sub(needed_blocks);
             let mut block_ts_cache: HashMap<u64, i64> = HashMap::new();
 
@@ -456,7 +468,9 @@ impl ChainAdapter for EvmAdapter {
                                         ts
                                     }
                                 };
-                                if blk_ts < inv.created_at - 5 {
+                                // Strict `blk_ts > inv.created_at` prevents hijacking pre-existing
+                                // same-second already-mined unmatched deposits on fast chains (BSC/Arbitrum).
+                                if blk_ts <= inv.created_at {
                                     continue;
                                 }
                             }
@@ -485,54 +499,89 @@ impl ChainAdapter for EvmAdapter {
         }
 
         // 2. Native ETH invoices: low-overhead balance delta between latest and safe_block (tip - required_confirmations)
-        // Avoids full block scanning and natively supports smart-contract internal transfers
+        // Avoids full block scanning and natively supports smart-contract internal transfers.
+        // Per-invoice errors are logged and skipped so one failing native lookup never discards ERC-20 results.
         for inv in native_invoices {
-            let latest_bal = self.balance_at(&inv.watch_address, "latest").await?;
+            let latest_bal = match self.balance_at(&inv.watch_address, "latest").await {
+                Ok(bal) => bal,
+                Err(e) => {
+                    warn!(
+                        chain = %self.chain,
+                        invoice_id = %inv.id,
+                        error = %e,
+                        "evm native latest balance_at failed; marking invoice scan non-authoritative"
+                    );
+                    incomplete_ids.insert(inv.id.clone());
+                    continue;
+                }
+            };
             if latest_bal == 0 {
                 continue;
             }
             let safe_block = tip.saturating_sub(inv.required_confirmations.saturating_sub(1));
             let safe_tag = format!("0x{safe_block:x}");
             let confirmed_bal = match self.balance_at(&inv.watch_address, &safe_tag).await {
-                Ok(bal) => bal,
+                Ok(bal) => bal.min(latest_bal),
                 Err(e) => {
                     warn!(
                         chain = %self.chain,
                         invoice_id = %inv.id,
                         safe_block,
                         error = %e,
-                        "evm historical balance_at(safe_block) failed; check RPC state retention"
+                        "evm historical balance_at(safe_block) failed; marking invoice scan non-authoritative"
                     );
-                    return Err(e);
+                    incomplete_ids.insert(inv.id.clone());
+                    continue;
                 }
             };
 
-            let (amount, confs, is_confirmed) = if confirmed_bal > 0 {
-                (confirmed_bal, inv.required_confirmations, true)
-            } else {
-                (latest_bal, 1, inv.required_confirmations <= 1)
-            };
-
-            results
-                .entry(inv.id.clone())
-                .or_default()
-                .push(ObservedTransfer {
-                    tx_hash: format!(
-                        "{}_balance:{}",
-                        self.chain.as_str(),
-                        inv.watch_address.to_ascii_lowercase()
-                    ),
+            let bal_hash = format!(
+                "{}_balance:{}",
+                self.chain.as_str(),
+                inv.watch_address.to_ascii_lowercase()
+            );
+            let entry = results.entry(inv.id.clone()).or_default();
+            if confirmed_bal > 0 {
+                entry.push(ObservedTransfer {
+                    tx_hash: bal_hash.clone(),
                     output_index: 0,
-                    amount: AtomicAmount(amount),
+                    amount: AtomicAmount(confirmed_bal),
                     block_height: Some(tip as i64),
                     block_hash: None,
-                    confirmations: confs,
-                    is_confirmed,
+                    confirmations: inv.required_confirmations,
+                    is_confirmed: true,
                     stealth_key: None,
                 });
+                // Surface any unconfirmed top-up above confirmed_bal so 1-wei confirmed dust
+                // cannot blind timely customer payments before `expires_at`.
+                let unconfirmed_delta = latest_bal.saturating_sub(confirmed_bal);
+                if unconfirmed_delta > 0 {
+                    entry.push(ObservedTransfer {
+                        tx_hash: bal_hash,
+                        output_index: 1,
+                        amount: AtomicAmount(unconfirmed_delta),
+                        block_height: Some(tip as i64),
+                        block_hash: None,
+                        confirmations: 1,
+                        is_confirmed: inv.required_confirmations <= 1,
+                        stealth_key: None,
+                    });
+                }
+            } else {
+                entry.push(ObservedTransfer {
+                    tx_hash: bal_hash,
+                    output_index: 0,
+                    amount: AtomicAmount(latest_bal),
+                    block_height: Some(tip as i64),
+                    block_hash: None,
+                    confirmations: 1,
+                    is_confirmed: inv.required_confirmations <= 1,
+                    stealth_key: None,
+                });
+            }
         }
 
-        Ok(results)
+        Ok((results, incomplete_ids))
     }
 
     async fn verify_tx_for_invoice(
@@ -588,9 +637,9 @@ impl ChainAdapter for EvmAdapter {
 
         if invoice.address_mode == AddressMode::TreasuryAmount {
             let blk_ts = self.block_timestamp(blk_num).await?;
-            if blk_ts < invoice.created_at - 5 {
+            if blk_ts <= invoice.created_at {
                 return Err(ChainError::Permanent(
-                    "transaction predates this treasury_amount invoice".into(),
+                    "transaction predates or coincides with this treasury_amount invoice creation".into(),
                 ));
             }
         }

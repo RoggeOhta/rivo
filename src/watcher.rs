@@ -80,7 +80,11 @@ pub async fn run_watcher_loop(ctx: Arc<WatcherContext>, mut shutdown: watch::Rec
 
         let mut by_chain: HashMap<Chain, Vec<Invoice>> = HashMap::new();
         for inv in watchable {
-            if inv.status.is_active() || include_grace {
+            // Keep pre-expiry Underpaid invoices on the active poll cadence so customer top-ups
+            // arriving within minutes of `expires_at` are not delayed into LatePaid by grace_poll_secs.
+            let is_active_poll = inv.status.is_active()
+                || (inv.status == crate::domain::InvoiceStatus::Underpaid && now <= inv.expires_at);
+            if is_active_poll || include_grace {
                 by_chain.entry(inv.chain).or_default().push(inv);
             }
         }
@@ -93,24 +97,38 @@ pub async fn run_watcher_loop(ctx: Arc<WatcherContext>, mut shutdown: watch::Rec
                 };
                 let ctx_clone = ctx.clone();
                 handles.push((chain, tokio::spawn(async move {
-                    let (observations, scan_ok) = match adapter.check_invoices(&invs).await {
-                        Ok(map) => (map, true),
-                        Err(e) => {
+                    // Per-chain timeout prevents a single degraded RPC or deep scan from head-of-line
+                    // blocking polling for all other healthy chains.
+                    let poll_res = tokio::time::timeout(
+                        Duration::from_secs(45),
+                        adapter.check_invoices_checked(&invs),
+                    )
+                    .await;
+                    let (observations, incomplete_ids, scan_ok) = match poll_res {
+                        Ok(Ok((map, incomplete))) => (map, incomplete, true),
+                        Ok(Err(e)) => {
                             let err_str = e.to_string();
                             warn!(chain = %chain, error = %err_str, "chain poll failed; keeping existing state");
                             ctx_clone.alerts.notify_chain_unhealthy(chain, &err_str);
-                            (HashMap::new(), false)
+                            (HashMap::new(), std::collections::HashSet::new(), false)
+                        }
+                        Err(_) => {
+                            let err_str = "chain poll timed out after 45s".to_string();
+                            warn!(chain = %chain, error = %err_str, "chain poll timed out; keeping existing state");
+                            ctx_clone.alerts.notify_chain_unhealthy(chain, &err_str);
+                            (HashMap::new(), std::collections::HashSet::new(), false)
                         }
                     };
                     let check_now = Utc::now().timestamp();
                     for inv in invs {
                         let transfers = observations.get(&inv.id).map(Vec::as_slice).unwrap_or(&[]);
+                        let authoritative = scan_ok && !incomplete_ids.contains(&inv.id);
                         match ctx_clone
                             .storage
                             .apply_observations_and_transition(
                                 &inv,
                                 transfers,
-                                scan_ok,
+                                authoritative,
                                 check_now,
                                 ctx_clone.cfg.server.tolerance_bps,
                             )

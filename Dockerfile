@@ -5,7 +5,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
 COPY benches ./benches
-RUN cargo build --release --bin rivo
+RUN cargo build --release --locked --bin rivo
 
 # Stage 2: Minimal headless production runtime (zero Node/Bun, zero external DB, zero wallet daemons)
 FROM debian:bookworm-slim AS runtime
@@ -16,9 +16,7 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY --from=rust-builder /build/target/release/rivo /usr/local/bin/rivo
-COPY config.testnet.toml /app/config.testnet.toml
-RUN chmod 0444 /app/config.testnet.toml \
-    && mkdir -p /app/data \
+RUN mkdir -p /app/data \
     && chown rivo:rivo /app/data \
     && chmod 0700 /app/data
 

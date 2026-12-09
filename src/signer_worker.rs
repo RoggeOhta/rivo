@@ -7,7 +7,7 @@ use crate::tx_signer::evm::{
     sign_and_broadcast_evm_with_bounds,
 };
 use crate::tx_signer::sol::{
-    check_sol_tx_confirmation, sign_and_broadcast_sol, sol_address_from_key,
+    check_sol_tx_confirmation, sol_address_from_key,
 };
 use crate::tx_signer::tron::{
     check_tron_tx_confirmation, sign_and_broadcast_tron, tron_address_from_key,
@@ -160,6 +160,49 @@ struct LedgerEntry {
     amount: AtomicAmount,
 }
 
+/// Rent exemption cost (in lamports) to create a standard SPL Associated Token Account (~0.00203928 SOL).
+const SOL_ATA_RENT_LAMPORTS: u128 = 2_039_280;
+/// Maximum gateway HTTP response body size accepted by the isolated signer (1 MiB).
+const MAX_GATEWAY_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum number of broadcasted payouts processed per confirmation poll cycle.
+const MAX_BROADCASTED_POLL_BATCH: usize = 200;
+
+/// Strictly validates gateway-supplied `payout.id` before interpolating into URL paths or storing in the ledger.
+fn is_valid_payout_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    mut resp: reqwest::Response,
+) -> Result<T, String> {
+    if let Some(len) = resp.content_length()
+        && len > MAX_GATEWAY_BODY_BYTES as u64
+    {
+        return Err(format!(
+            "gateway response too large ({len} bytes > {MAX_GATEWAY_BODY_BYTES})"
+        ));
+    }
+    // Stream chunk-by-chunk so chunked/HTTP2 responses without Content-Length cannot OOM-kill the signer.
+    let mut buf = Vec::with_capacity(
+        resp.content_length()
+            .map(|n| (n as usize).min(MAX_GATEWAY_BODY_BYTES))
+            .unwrap_or(4096),
+    );
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > MAX_GATEWAY_BODY_BYTES {
+            return Err(format!(
+                "gateway response body exceeded {MAX_GATEWAY_BODY_BYTES} byte hard cap"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| e.to_string())
+}
+
 /// Durable local rolling 24h spend ledger & `payout_id` deduplication journal inside the isolated signer process
 /// (Defense-in-Depth against compromised/replayed gateway or crash/restart cap resets).
 struct LocalSpendLedger {
@@ -167,6 +210,8 @@ struct LocalSpendLedger {
     /// All payout IDs ever reserved/signed by this signer, distinguishing confirmed Broadcasted from Uncertain/Reserved.
     seen_payouts: HashMap<String, SeenPayoutState>,
     path: Option<PathBuf>,
+    /// Advisory exclusive file lock preventing two concurrent signer processes from multiplying 24h caps or corrupting JSONL.
+    _lock_file: Option<std::fs::File>,
 }
 
 impl LocalSpendLedger {
@@ -175,6 +220,36 @@ impl LocalSpendLedger {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let mut lock_file = None;
+        if let Some(ref p) = path_buf {
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating spend_log_path parent dir: {e}"))?;
+            }
+            let lock_path = PathBuf::from(format!("{}.lock", p.display()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let lf = opts.open(&lock_path).map_err(|e| {
+                format!(
+                    "failed opening signer spend lock {}: {e}",
+                    lock_path.display()
+                )
+            })?;
+            lf.try_lock().map_err(|e| {
+                format!(
+                    "another rivo signer instance already holds spend ledger lock {} ({e}); refusing to run concurrent signers on the same hot wallet",
+                    lock_path.display()
+                )
+            })?;
+            lock_file = Some(lf);
+        }
         let mut entries: Vec<LedgerEntry> = Vec::new();
         let mut seen_payouts: HashMap<String, SeenPayoutState> = HashMap::new();
         if let Some(ref p) = path_buf
@@ -240,6 +315,7 @@ impl LocalSpendLedger {
             entries,
             seen_payouts,
             path: path_buf,
+            _lock_file: lock_file,
         })
     }
 
@@ -398,9 +474,14 @@ impl LocalSpendLedger {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed creating spend_log_path parent dir: {e}"))?;
         }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
             .open(p)
             .map_err(|e| format!("failed opening spend_log_path {}: {e}", p.display()))?;
         #[cfg(unix)]
@@ -449,9 +530,13 @@ pub async fn run_signer_worker(
     } else {
         ua
     };
+    // Disable HTTP redirects and ambient proxy env vars so a compromised gateway or MITM'd RPC
+    // cannot SSRF internal hosts or exfiltrate X-Signer-Key / TRON-PRO-API-KEY via 3xx redirects.
     let http = Client::builder()
         .timeout(Duration::from_secs(20))
         .pool_max_idle_per_host(4)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .user_agent(ua)
         .build()?;
 
@@ -551,7 +636,15 @@ async fn lease_one(
         let txt = resp.text().await.unwrap_or_default();
         return Err(format!("HTTP {status}: {txt}"));
     }
-    let parsed: LeaseResp = resp.json().await.map_err(|e| e.to_string())?;
+    let parsed: LeaseResp = read_bounded_json(resp).await?;
+    if let Some(ref p) = parsed.payout
+        && !is_valid_payout_id(&p.id)
+    {
+        return Err(format!(
+            "gateway returned invalid payout.id {:?} (refusing path traversal)",
+            p.id
+        ));
+    }
     Ok(parsed.payout)
 }
 
@@ -696,6 +789,113 @@ async fn process_leased_payout(
         return;
     }
 
+    // Defense-in-Depth Check #4b: Solana SPL ATA rent sponsorship budget check.
+    // Creating a missing recipient ATA transfers ~0.00203928 SOL from the hot wallet's native SOL
+    // balance; verify `dst_ata` is ALREADY an initialized 165-byte SPL Token account (`owner == Tokenkeg`)
+    // and ONLY include `CreateAssociatedTokenAccountIdempotent` when `!ata_initialized` (closing both
+    // the pre-funded System-Account PDA bypass and the CloseAccount TOCTOU completely).
+    let mut sol_ata_rent_reserved = false;
+    let mut sol_create_ata = false;
+    let rent_entry_id = format!("{}:ata_rent", payout.id);
+    if payout.chain == Chain::Sol
+        && let Some(ref mint) = expected_contract
+    {
+        let urls = cfg.rpc.urls_for(Chain::Sol);
+        let dst_ata = match crate::crypto::derive_solana_ata(&payout.to_address, mint) {
+            Ok(a) => a,
+            Err(e) => {
+                let msg = format!("failed deriving recipient Solana ATA: {e}");
+                let _ = report_failed(http, cfg, &payout.id, lease_token, &msg, false).await;
+                return;
+            }
+        };
+        let ata_initialized = match crate::tx_signer::sol::verify_sol_rpc_urls_network(
+            http,
+            urls,
+            cfg.network,
+        )
+        .await
+        {
+            Ok(v_urls) => {
+                match crate::tx_signer::sol::sol_spl_ata_initialized(http, &v_urls, &dst_ata).await {
+                    Ok(exists) => exists,
+                    Err(e) => {
+                        let msg = format!("failed checking recipient Solana ATA state: {e}");
+                        let _ = report_failed(http, cfg, &payout.id, lease_token, &msg, true).await;
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("failed verifying Solana RPC network before ATA check: {e}");
+                let _ = report_failed(http, cfg, &payout.id, lease_token, &msg, true).await;
+                return;
+            }
+        };
+        if !ata_initialized {
+            sol_create_ata = true;
+            let (sol_chain_spent, sol_asset_spent) =
+                ledger.prune_and_sum_both_decimal(Chain::Sol, "SOL", now);
+            // Evaluate SOL rent sponsorship against single/daily caps WITHOUT applying `min_single_amount.SOL`
+            // (so a normal SOL payout floor like 0.01 SOL does not break legitimate SPL payouts to new wallets).
+            // Also enforce a hard default 0.2 SOL/24h rent ceiling even if `allow_uncapped_assets = true`.
+            let mut rent_policy = cfg.policy.clone();
+            rent_policy.min_single_amount.clear();
+            if cfg.allow_uncapped_assets
+                && !rent_policy
+                    .max_daily_amount
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("SOL") || k.eq_ignore_ascii_case("sol:SOL"))
+            {
+                rent_policy
+                    .max_daily_amount
+                    .insert("sol:SOL".to_string(), "0.2".to_string());
+            }
+            if let Err(violation) = crate::domain::evaluate_payout_policy_dual_decimal(
+                &rent_policy,
+                Chain::Sol,
+                "SOL",
+                9,
+                payout.kind,
+                &payout.to_address,
+                AtomicAmount(SOL_ATA_RENT_LAMPORTS),
+                sol_chain_spent,
+                sol_asset_spent,
+                !cfg.allow_uncapped_assets,
+            ) {
+                let msg = format!(
+                    "signer rejected SPL payout requiring new ATA rent (~0.00203928 SOL) under local SOL policy: {violation}"
+                );
+                error!(payout_id = %payout.id, %msg, "refusing uncapped SOL ATA rent sponsorship");
+                let _ = report_failed(http, cfg, &payout.id, lease_token, &msg, false).await;
+                return;
+            }
+            if !dry_run {
+                if let Err(e) = ledger.reserve_before_broadcast(
+                    now,
+                    &rent_entry_id,
+                    Chain::Sol,
+                    "SOL".to_string(),
+                    9,
+                    AtomicAmount(SOL_ATA_RENT_LAMPORTS),
+                ) {
+                    error!(payout_id = %payout.id, error = %e, "CRITICAL: failed to persist SOL ATA rent reservation");
+                    let _ = report_failed(
+                        http,
+                        cfg,
+                        &payout.id,
+                        lease_token,
+                        &format!("signer local spend ledger I/O failure: {e}"),
+                        true,
+                    )
+                    .await;
+                    return;
+                }
+                sol_ata_rent_reserved = true;
+            }
+        }
+    }
+
     let intent = TransferIntent {
         chain: payout.chain,
         network: payout.network,
@@ -717,6 +917,9 @@ async fn process_leased_payout(
             amount_atomic,
         )
     {
+        if sol_ata_rent_reserved {
+            ledger.abort_pre_broadcast(now, &rent_entry_id, Chain::Sol, "SOL".to_string(), 9);
+        }
         error!(payout_id = %payout.id, error = %e, "CRITICAL: failed to persist pre-broadcast spend journal; refusing to sign");
         let _ = report_failed(
             http,
@@ -730,12 +933,13 @@ async fn process_leased_payout(
         return;
     }
 
+    let verified_amount_str = amount_atomic.format_decimal(expected_decimals);
     info!(
         payout_id = %payout.id,
         kind = %payout.kind,
         chain = %payout.chain,
-        asset = %payout.asset,
-        amount = %payout.amount,
+        asset = %canon_asset,
+        amount = %verified_amount_str,
         to = %payout.to_address,
         dry_run,
         "signing leased payout"
@@ -784,7 +988,18 @@ async fn process_leased_payout(
         }
     } else if payout.chain == Chain::Sol {
         match &keys.sol {
-            Some(k) => sign_and_broadcast_sol(http, &cfg.rpc.sol, &intent, k, k, dry_run).await,
+            Some(k) => {
+                crate::tx_signer::sol::sign_and_broadcast_sol_with_ata_creation(
+                    http,
+                    &cfg.rpc.sol,
+                    &intent,
+                    k,
+                    k,
+                    dry_run,
+                    sol_create_ata,
+                )
+                .await
+            }
             None => Err(SignerError::Permanent(
                 "missing RIVO_SIGNER_SOL_KEY for Solana payout".into(),
             )),
@@ -927,6 +1142,10 @@ async fn process_leased_payout(
                     );
                 }
             } else {
+                // Every post-broadcast ambiguous failure returns `SignerError::BroadcastUncertain`
+                // (handled above). Reaching this branch guarantees the failure occurred strictly
+                // before broadcast (e.g. gasPrice/blockhash RPC 502 or balance validation), so
+                // abort the pre-broadcast ledger reservation to allow safe retries without wedging.
                 if !dry_run {
                     ledger.abort_pre_broadcast(
                         now,
@@ -935,6 +1154,15 @@ async fn process_leased_payout(
                         canon_asset.clone(),
                         expected_decimals,
                     );
+                    if sol_ata_rent_reserved {
+                        ledger.abort_pre_broadcast(
+                            now,
+                            &rent_entry_id,
+                            Chain::Sol,
+                            "SOL".to_string(),
+                            9,
+                        );
+                    }
                 }
                 warn!(
                     payout_id = %payout.id,
@@ -974,9 +1202,13 @@ async fn poll_broadcasted_confirmations(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let list: Vec<PayoutView> = resp.json().await.map_err(|e| e.to_string())?;
+    let list: Vec<PayoutView> = read_bounded_json(resp).await?;
 
-    for p in list {
+    for p in list.into_iter().take(MAX_BROADCASTED_POLL_BATCH) {
+        if !is_valid_payout_id(&p.id) {
+            warn!(payout_id = %p.id, "ignoring broadcasted payout with invalid id");
+            continue;
+        }
         if p.network != cfg.network {
             continue;
         }
@@ -1293,6 +1525,13 @@ mod tests {
             .unwrap();
         ledger.record_uncertain_tx_hash(now, "pay_4", "0xuncertain", Chain::Eth, "USDT".into(), 6);
 
+        // Concurrent second signer opening the same spend_log_path MUST fail closed via advisory lock
+        assert!(
+            LocalSpendLedger::load(Some(&path_str)).is_err(),
+            "concurrent signer on the same spend_log_path must be blocked by exclusive lock"
+        );
+        drop(ledger);
+
         // Reload from disk to simulate signer process restart
         let mut reloaded = LocalSpendLedger::load(Some(&path_str)).unwrap();
         assert_eq!(
@@ -1314,11 +1553,19 @@ mod tests {
         assert_eq!(asset_spent, Decimal::from_str("100").unwrap());
         let (eth_spent, _) = reloaded.prune_and_sum_both_decimal(Chain::Eth, "USDT", now);
         assert_eq!(eth_spent, Decimal::from_str("70").unwrap());
+        drop(reloaded);
 
         // Corrupted JSONL line must fail closed instead of resetting 24h spend to 0
         std::fs::write(&tmp, "{not-valid-json}\n").unwrap();
         assert!(LocalSpendLedger::load(Some(&path_str)).is_err());
 
+        // Payout ID path-traversal guard
+        assert!(is_valid_payout_id("pay_abc-123"));
+        assert!(!is_valid_payout_id("../admin/approve"));
+        assert!(!is_valid_payout_id("pay/123"));
+        assert!(!is_valid_payout_id(""));
+
         let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(format!("{path_str}.lock"));
     }
 }

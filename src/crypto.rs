@@ -8,12 +8,35 @@ use rand::rngs::OsRng;
 use sha2::{Digest, Sha256, Sha512};
 use std::str::FromStr;
 use tiny_keccak::{Hasher, Keccak};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 type HmacSha512 = Hmac<Sha512>;
 
 const SOL_TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const SOL_ASSOCIATED_TOKEN_PROGRAM_ID: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+
+/// Validates an extended public key (`xpub`) at startup.
+/// When `require_external_depth_4` is true (mainnet), enforces BIP-44 external-chain depth == 4
+/// (`m/44'/60'/0'/0` or `m/44'/195'/0'/0`) so operators cannot accidentally paste a depth-3
+/// account-level xpub (`m/44'/60'/0'`) and derive unspendable non-standard paths.
+pub fn validate_xpub(xpub_str: &str, require_external_depth_4: bool) -> Result<(), DomainError> {
+    let xpub = XPub::from_str(xpub_str.trim())
+        .map_err(|e| DomainError::InvalidInput(format!("invalid xpub: {e}")))?;
+    if require_external_depth_4 && xpub.attrs().depth != 4 {
+        return Err(DomainError::InvalidInput(format!(
+            "mainnet xpub must be a depth-4 BIP-44 external-chain xpub (e.g. m/44'/60'/0'/0 or m/44'/195'/0'/0), got depth={}. Using a depth-3 account xpub would derive unspendable addresses.",
+            xpub.attrs().depth
+        )));
+    }
+    // Sanity-verify index 0 derivation succeeds
+    let _ = xpub
+        .derive_child(
+            ChildNumber::new(0, false)
+                .map_err(|e| DomainError::InvalidInput(format!("invalid child 0: {e}")))?,
+        )
+        .map_err(|e| DomainError::InvalidInput(format!("xpub child derivation failed: {e}")))?;
+    Ok(())
+}
 
 /// Non-hardened watch-only derivation of a 20-byte secp256k1 Keccak address from an xPub (shared by ETH and TRON)
 pub fn derive_secp256k1_address20(xpub_str: &str, index: u32) -> Result<[u8; 20], DomainError> {
@@ -185,21 +208,19 @@ pub fn generate_sol_slip0010_pool(
             .map_err(|e| DomainError::InvalidInput(format!("mnemonic generation failed: {e}")))?,
     };
 
-    let mut seed = mnemonic.to_seed("");
+    let seed = Zeroizing::new(mnemonic.to_seed(""));
     let mut results = Vec::with_capacity(count as usize);
 
     for offset in 0..count {
         let idx = start_index
             .checked_add(offset)
             .ok_or_else(|| DomainError::Overflow("solana pool derivation index overflow".into()))?;
-        let mut key_bytes = slip0010_derive_ed25519(&seed, &[44, 501, idx, 0])?;
+        let key_bytes = Zeroizing::new(slip0010_derive_ed25519(&seed[..], &[44, 501, idx, 0])?);
         let signing = SigningKey::from_bytes(&key_bytes);
         let pubkey = bs58::encode(signing.verifying_key().as_bytes()).into_string();
-        key_bytes.zeroize();
         results.push((i64::from(idx), pubkey));
     }
 
-    seed.zeroize();
     Ok((mnemonic.to_string(), results))
 }
 

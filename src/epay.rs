@@ -14,8 +14,18 @@ use md5::{Digest, Md5};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+fn epay_order_lock(out_trade_no: &str) -> &'static tokio::sync::Mutex<()> {
+    static STRIPES: OnceLock<[tokio::sync::Mutex<()>; 64]> = OnceLock::new();
+    let stripes = STRIPES.get_or_init(|| std::array::from_fn(|_| tokio::sync::Mutex::new(())));
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    out_trade_no.hash(&mut h);
+    &stripes[(h.finish() as usize) % stripes.len()]
+}
 
 pub const EPAY_EVENT_TYPE: &str = "epay.notify";
 const MAX_EPAY_PARAMS: usize = 32;
@@ -386,12 +396,51 @@ async fn create_epay_checkout_session(
         param,
     };
 
-    // Prevent cross-namespace `out_trade_no` shadowing if a direct `/mapi.php` invoice already exists
+    let _epay_guard = epay_order_lock(&out_trade_no).lock().await;
+
+    // Atomically reserve `out_trade_no` in `epay_orders` inside BEGIN IMMEDIATE so concurrent
+    // `/submit.php` and `/mapi.php` calls can NEVER race to create duplicate active price locks.
+    let now_ts = chrono::Utc::now().timestamp();
+    let slot_token = format!("sess:{}", uuid::Uuid::new_v4().simple());
+    let reserved_new = match state
+        .storage
+        .reserve_epay_order_slot(
+            state.cfg.server.network,
+            &out_trade_no,
+            "session",
+            &slot_token,
+            now_ts,
+        )
+        .await
+    {
+        Ok(None) => true,
+        Ok(Some((existing_kind, _))) if existing_kind == "session" => false,
+        Ok(Some((existing_kind, _))) => {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("out_trade_no '{out_trade_no}' was already reserved as '{existing_kind}'"),
+            ));
+        }
+        Err(e) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("epay order reservation failed: {e}"),
+            ));
+        }
+    };
+
+    // Legacy backward-compatibility check for orders created before migration 007
     if let Ok(Some(_)) = state
         .storage
         .find_invoice_by_idempotency(state.cfg.server.network, &format!("epay:{out_trade_no}"))
         .await
     {
+        if reserved_new {
+            let _ = state
+                .storage
+                .release_epay_order_slot(state.cfg.server.network, &out_trade_no, &slot_token)
+                .await;
+        }
         return Err((
             StatusCode::CONFLICT,
             format!("out_trade_no '{out_trade_no}' was already used as a direct invoice"),
@@ -411,10 +460,18 @@ async fn create_epay_checkout_session(
         idempotency_key: Some(format!("epay-sess:{out_trade_no}")),
     };
 
-    create_checkout_session_core(state, input)
-        .await
-        .map(|(sess, _)| sess.id)
-        .map_err(|e| (e.status, e.message))
+    match create_checkout_session_core(state, input).await {
+        Ok((sess, _)) => Ok(sess.id),
+        Err(e) => {
+            if reserved_new {
+                let _ = state
+                    .storage
+                    .release_epay_order_slot(state.cfg.server.network, &out_trade_no, &slot_token)
+                    .await;
+            }
+            Err((e.status, e.message))
+        }
+    }
 }
 
 async fn mapi_get(
@@ -524,7 +581,52 @@ async fn create_epay_invoice(
         param,
     };
 
-    // Prevent cross-namespace `out_trade_no` shadowing if a `/submit.php` checkout session already exists
+    // When checkout sessions are enabled for multi-currency selection and the caller uses a generic/unmapped
+    // type (falling back to `default_channel`), refuse cross-endpoint replay of `/submit.php` links on `/mapi.php`
+    // unless the channel is explicitly mapped in `epay.channels`.
+    if epay.use_checkout_session && !epay.channels.contains_key(&epay_meta.pay_type) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "epay.use_checkout_session is enabled; generic type '{}' must use /submit.php rather than /mapi.php",
+                epay_meta.pay_type
+            ),
+        ));
+    }
+
+    let _epay_guard = epay_order_lock(&out_trade_no).lock().await;
+
+    // Atomically reserve `out_trade_no` in `epay_orders` inside BEGIN IMMEDIATE
+    let now_ts = chrono::Utc::now().timestamp();
+    let slot_token = format!("inv:{}", uuid::Uuid::new_v4().simple());
+    let reserved_new = match state
+        .storage
+        .reserve_epay_order_slot(
+            state.cfg.server.network,
+            &out_trade_no,
+            "invoice",
+            &slot_token,
+            now_ts,
+        )
+        .await
+    {
+        Ok(None) => true,
+        Ok(Some((existing_kind, _))) if existing_kind == "invoice" => false,
+        Ok(Some((existing_kind, _))) => {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("out_trade_no '{out_trade_no}' was already reserved as '{existing_kind}'"),
+            ));
+        }
+        Err(e) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("epay order reservation failed: {e}"),
+            ));
+        }
+    };
+
+    // Legacy backward-compatibility check for sessions created before migration 007
     if let Ok(Some(_)) = state
         .storage
         .find_checkout_session_by_idempotency(
@@ -533,6 +635,12 @@ async fn create_epay_invoice(
         )
         .await
     {
+        if reserved_new {
+            let _ = state
+                .storage
+                .release_epay_order_slot(state.cfg.server.network, &out_trade_no, &slot_token)
+                .await;
+        }
         return Err((
             StatusCode::CONFLICT,
             format!("out_trade_no '{out_trade_no}' was already used as a checkout session"),
@@ -555,10 +663,18 @@ async fn create_epay_invoice(
         idempotency_key: Some(format!("epay:{out_trade_no}")),
     };
 
-    create_invoice_core(state, input)
-        .await
-        .map(|(inv, _)| inv)
-        .map_err(|e| (e.status, e.message))
+    match create_invoice_core(state, input).await {
+        Ok((inv, _)) => Ok(inv),
+        Err(e) => {
+            if reserved_new {
+                let _ = state
+                    .storage
+                    .release_epay_order_slot(state.cfg.server.network, &out_trade_no, &slot_token)
+                    .await;
+            }
+            Err((e.status, e.message))
+        }
+    }
 }
 
 async fn api_query(
@@ -608,7 +724,7 @@ async fn api_query(
     }
     if state
         .rate_limiter
-        .check(&format!("epay_query:{client_ip}"))
+        .check_public(&format!("epay_query:{client_ip}"))
         .is_err()
     {
         return (
@@ -619,16 +735,88 @@ async fn api_query(
     }
 
     let inv_res = if let Some(trade_no) = q.get("trade_no").filter(|s| !s.is_empty()) {
-        state
+        let direct = state
             .storage
             .get_invoice(trade_no)
             .await
-            .map(|opt| opt.filter(|i| i.network == state.cfg.server.network))
+            .map(|opt| opt.filter(|i| i.network == state.cfg.server.network));
+        match direct {
+            Ok(Some(i)) => Ok(Some(i)),
+            Ok(None) => {
+                // `trade_no` may be a CheckoutSession ID returned before the buyer selected a chain
+                if let Ok(Some(sess)) = state.storage.get_checkout_session(trade_no).await
+                    && sess.network == state.cfg.server.network
+                {
+                    if let Some(ref inv_id) = sess.invoice_id {
+                        state
+                            .storage
+                            .get_invoice(inv_id)
+                            .await
+                            .map(|opt| opt.filter(|i| i.network == state.cfg.server.network))
+                    } else if let Some(meta) = sess
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("_epay"))
+                        .and_then(|v| serde_json::from_value::<EpayMeta>(v.clone()).ok())
+                    {
+                        return Json(serde_json::json!({
+                            "code": 1,
+                            "msg": "succ",
+                            "trade_no": sess.id,
+                            "out_trade_no": sess.external_id.unwrap_or_default(),
+                            "type": meta.pay_type,
+                            "pid": epay.pid,
+                            "name": meta.name,
+                            "money": meta.money,
+                            "status": 0,
+                            "param": meta.param.unwrap_or_default(),
+                        }))
+                        .into_response();
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(e) => Err(e),
+        }
     } else if let Some(out_trade_no) = q.get("out_trade_no").filter(|s| !s.is_empty()) {
-        state
+        // Resolve strictly by EPay idempotency namespaces (`epay:{out_trade_no}` / `epay-sess:{out_trade_no}`)
+        // so an unrelated REST invoice sharing the same `external_id` can never shadow an EPay order.
+        match state
             .storage
-            .find_invoice_by_external_id(state.cfg.server.network, out_trade_no)
+            .find_invoice_by_idempotency(state.cfg.server.network, &format!("epay:{out_trade_no}"))
             .await
+        {
+            Ok(Some(i)) => Ok(Some(i)),
+            Ok(None) => match state
+                .storage
+                .find_checkout_session_by_idempotency(
+                    state.cfg.server.network,
+                    &format!("epay-sess:{out_trade_no}"),
+                )
+                .await
+            {
+                Ok(Some(sess)) => {
+                    if let Some(ref inv_id) = sess.invoice_id {
+                        state
+                            .storage
+                            .get_invoice(inv_id)
+                            .await
+                            .map(|opt| opt.filter(|i| i.network == state.cfg.server.network))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Ok(None) => state
+                    .storage
+                    .find_invoice_by_external_id(state.cfg.server.network, out_trade_no)
+                    .await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
     } else {
         return (
             StatusCode::BAD_REQUEST,

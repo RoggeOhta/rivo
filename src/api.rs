@@ -308,10 +308,33 @@ async fn pre_auth_admin_middleware(
     Ok(next.run(req).await)
 }
 
-/// Resolves the caller's canonical IP for per-IP auth brute-force isolation & rate limiting.
-/// Only trusts `X-Forwarded-For` / `X-Real-IP` when the TCP peer matches an explicit IP or CIDR in
-/// `server.trusted_proxies` (normalizing IPv4-mapped IPv6 like `::ffff:127.0.0.1` -> `127.0.0.1`
-/// and never accepting wildcard `"*"`). Walks `X-Forwarded-For` right-to-left skipping trusted hops.
+/// Parses an individual proxy header token as an IP, bracketed IPv6 (`[2001:db8::1]`), or `SocketAddr` (`203.0.113.1:54321`, `[::1]:8080`).
+fn parse_proxy_ip_token(raw: &[u8]) -> Option<IpAddr> {
+    let s = std::str::from_utf8(raw).ok()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(crate::security::canonical_ip(ip));
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
+        && let Ok(ip) = inner.parse::<IpAddr>()
+    {
+        return Some(crate::security::canonical_ip(ip));
+    }
+    if let Ok(sa) = s.parse::<SocketAddr>() {
+        return Some(crate::security::canonical_ip(sa.ip()));
+    }
+    None
+}
+
+/// Resolves the caller's canonical bucket key for per-IP auth brute-force isolation, rate limiting, and SSE limits.
+/// - Only trusts `X-Forwarded-For` / `X-Real-IP` when the TCP peer matches an explicit IP or CIDR in `server.trusted_proxies`.
+/// - Parses `X-Forwarded-For` from raw bytes (splitting on `b','`) so RFC 7230 `obs-text` (`>= 0x80`) in a
+///   client-controlled prefix can NEVER cause `to_str().ok()` to drop the trusted proxy's appended real IP.
+/// - Walks right-to-left and STOPS immediately (failing closed) if an unparseable hop is encountered,
+///   and NEVER falls back to `X-Real-IP` when any `X-Forwarded-For` header is present.
+/// - Normalizes IPv6 clients to `/64` prefix via `rate_limit_ip_key`.
 pub(crate) fn resolve_client_ip(
     peer: SocketAddr,
     headers: &HeaderMap,
@@ -324,34 +347,45 @@ pub(crate) fn resolve_client_ip(
             .any(|p| crate::security::ip_matches_trusted_proxy(ip, p))
     };
     if matches_trusted(peer_ip) {
-        let xff_chain: Vec<IpAddr> = headers
-            .get_all("x-forwarded-for")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|s| s.split(','))
-            .map(str::trim)
-            .filter_map(|s| s.parse::<IpAddr>().ok())
-            .map(crate::security::canonical_ip)
-            .collect();
-        if let Some(client_ip) = xff_chain
-            .iter()
-            .rev()
-            .find(|&&ip| !matches_trusted(ip))
-            .or_else(|| xff_chain.last())
-        {
-            return client_ip.to_string();
+        let mut xff_headers = headers.get_all("x-forwarded-for").iter().peekable();
+        if xff_headers.peek().is_some() {
+            // Collect raw comma-separated byte tokens across all XFF headers in order, then walk right-to-left
+            let mut tokens: Vec<&[u8]> = Vec::new();
+            for hv in xff_headers {
+                for part in hv.as_bytes().split(|&b| b == b',') {
+                    tokens.push(part);
+                }
+            }
+            let mut last_valid: Option<IpAddr> = None;
+            for tok in tokens.into_iter().rev() {
+                let Some(ip) = parse_proxy_ip_token(tok) else {
+                    // Unparseable hop encountered walking right-to-left: stop immediately instead of
+                    // skipping over a malformed proxy entry into attacker-supplied leftmost entries!
+                    break;
+                };
+                last_valid = Some(ip);
+                if !matches_trusted(ip) {
+                    return crate::security::rate_limit_ip_key(ip);
+                }
+            }
+            if let Some(ip) = last_valid {
+                return crate::security::rate_limit_ip_key(ip);
+            }
+            // Any XFF header was present but yielded no valid rightmost IP: fail closed to peer_ip
+            // (do NOT fall back to spoofable X-Real-IP).
+            return crate::security::rate_limit_ip_key(peer_ip);
         }
+        // Read the LAST X-Real-IP header (proxy-appended) rather than the first client-supplied one
         if let Some(real_ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .and_then(|s| s.parse::<IpAddr>().ok())
-            .map(crate::security::canonical_ip)
+            .get_all("x-real-ip")
+            .iter()
+            .next_back()
+            .and_then(|v| parse_proxy_ip_token(v.as_bytes()))
         {
-            return real_ip.to_string();
+            return crate::security::rate_limit_ip_key(real_ip);
         }
     }
-    peer_ip.to_string()
+    crate::security::rate_limit_ip_key(peer_ip)
 }
 
 pub(crate) fn check_merchant_auth(
@@ -927,12 +961,12 @@ fn verify_invoice_idempotency_match(
                 ));
             }
             let amount_ok = if existing.address_mode == AddressMode::TreasuryAmount {
-                // TreasuryAmount allocates a unique suffix `base + slot * step` (0..500)
+                // TreasuryAmount allocates a unique non-zero suffix `base + slot * step` (slot in 1..=500)
                 let step = cfg
                     .amount_suffix_step_for(existing.chain, existing.decimals)
                     .max(1);
                 let delta = existing.expected_atomic.0.checked_sub(req_atomic.0);
-                delta.is_some_and(|d| d % step == 0 && d / step < 500)
+                delta.is_some_and(|d| d % step == 0 && (1..=500).contains(&(d / step)))
             } else {
                 req_atomic == existing.expected_atomic
             };
@@ -1006,7 +1040,29 @@ async fn validate_fiat_bounds_usd(
         match state.pricing.fiat_to_usd(fiat_ccy, fiat_dec).await {
             Ok(u) => u,
             Err(e) => {
-                warn!(fiat = fiat_ccy, error = %e, "fiat_to_usd normalization unavailable; validating raw amount");
+                let has_usd_bounds = state.cfg.server.min_fiat_amount.is_some()
+                    || state.cfg.server.max_fiat_amount.is_some()
+                    || state
+                        .cfg
+                        .chains
+                        .evm_configs()
+                        .into_iter()
+                        .any(|(_, c)| c.enabled && c.treasury_max_fiat.is_some())
+                    || (state.cfg.chains.tron.enabled
+                        && state.cfg.chains.tron.treasury_max_fiat.is_some())
+                    || (state.cfg.chains.sol.enabled
+                        && state.cfg.chains.sol.treasury_max_fiat.is_some());
+                if has_usd_bounds {
+                    warn!(
+                        fiat = fiat_ccy,
+                        error = %e,
+                        "fiat_to_usd normalization unavailable while USD bounds/thresholds are configured; failing closed"
+                    );
+                    return Err(ApiError::service_unavailable(format!(
+                        "FX normalization unavailable for {fiat_ccy}; cannot verify USD amount bounds"
+                    )));
+                }
+                warn!(fiat = fiat_ccy, error = %e, "fiat_to_usd normalization unavailable (no USD bounds configured)");
                 fiat_dec
             }
         }
@@ -1262,8 +1318,8 @@ pub(crate) async fn create_invoice_core(
                     .cfg
                     .amount_suffix_step_for(existing.chain, existing.decimals)
                     .max(1);
-                let delta = existing.expected_atomic.0.abs_diff(expected_atomic.0);
-                delta % step == 0 && delta / step < 500
+                let delta = existing.expected_atomic.0.checked_sub(expected_atomic.0);
+                delta.is_some_and(|d| d % step == 0 && (1..=500).contains(&(d / step)))
             } else {
                 existing.expected_atomic == inv.expected_atomic
             };
@@ -1721,7 +1777,7 @@ async fn select_checkout_session_handler(
         let client_ip = resolve_client_ip(peer, &headers, &state.cfg.server.trusted_proxies);
         if let Err(retry_after) = state
             .rate_limiter
-            .check(&format!("checkout_select:{client_ip}"))
+            .check_public(&format!("checkout_select:{client_ip}"))
         {
             return Err(ApiError::too_many_requests(
                 "rate limit exceeded for checkout selection",
@@ -1956,10 +2012,12 @@ async fn invoice_sse_handler(
         Event::default().event("invoice").data(first_json),
     ));
 
-    // Close immediately after emitting snapshot for already-terminal or expired/cancelled invoices
-    // to prevent attackers from holding SSE slots open indefinitely with old invoice IDs.
+    // Close immediately after emitting snapshot for already-terminal, expired/cancelled,
+    // or past-watch-window Underpaid invoices so historical IDs cannot hold SSE slots open.
+    let now_ts = Utc::now().timestamp();
     let close_immediately = initial.status.is_terminal()
-        || matches!(initial.status, InvoiceStatus::Expired | InvoiceStatus::Cancelled);
+        || matches!(initial.status, InvoiceStatus::Expired | InvoiceStatus::Cancelled)
+        || (initial.status == InvoiceStatus::Underpaid && now_ts > initial.watch_until);
 
     let combined: Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> = if close_immediately
     {
@@ -2063,7 +2121,7 @@ async fn admin_list_webhooks(
     check_admin_auth(peer, &headers, &state)?;
     let list = state
         .storage
-        .list_webhooks(100)
+        .list_webhooks(state.cfg.server.network, 100)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(list))
@@ -2079,7 +2137,7 @@ async fn admin_replay_webhook(
     let now = Utc::now().timestamp();
     let ok = state
         .storage
-        .replay_webhook(&id, now)
+        .replay_webhook(state.cfg.server.network, &id, now)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     if !ok {
@@ -2277,15 +2335,11 @@ async fn admin_list_exceptions(
         }
     }
 
-    let webhooks = state
+    let dead_letter_webhooks = state
         .storage
-        .list_webhooks(200)
+        .list_dead_letter_webhooks(state.cfg.server.network, 200)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let dead_letter_webhooks = webhooks
-        .into_iter()
-        .filter(|w| w.status == "dead_letter")
-        .collect();
 
     Ok(Json(ExceptionsResponse {
         underpaid,
@@ -2333,6 +2387,7 @@ async fn admin_resolve_exception(
         )
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(ApiError::conflict)?
         .ok_or_else(|| ApiError::not_found(format!("invoice {id} not found")))?;
 
     let payments = state
@@ -2440,14 +2495,16 @@ pub fn format_sweep_csv(rows: &[SweepExportRow]) -> String {
     out
 }
 
-/// RFC 4180 CSV escaping with spreadsheet formula-injection neutralization (prefixes leading `=`, `+`, `-`, `@`, `\t`, `\r` with `'`).
+/// RFC 4180 CSV escaping with spreadsheet formula-injection neutralization.
+/// Checks first non-whitespace character across ALL whitespace (including `\n`, `\r`, `\t`, `\x0b`, `\x0c`, BOM)
+/// as well as leading control/delimiter chars (`=`, `+`, `-`, `@`, `|`, `\t`, `\r`, `\n`).
 fn csv_escape(field: &str) -> String {
-    let trimmed_start = field.trim_start_matches(' ');
+    let trimmed_start = field.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
     let needs_formula_guard = trimmed_start
         .chars()
         .next()
-        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
-        || field.starts_with(['\t', '\r']);
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '|'))
+        || field.starts_with(['\t', '\r', '\n', '\x0b', '\x0c']);
     let safe = if needs_formula_guard {
         format!("'{field}")
     } else {
@@ -3140,8 +3197,17 @@ mod tests {
             "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"
         );
         assert_eq!(inv_a["deposit_address"], inv_b["deposit_address"]);
-        assert_eq!(inv_a["expected_amount"], "10");
-        assert_eq!(inv_b["expected_amount"], "10.0001");
+        let amt_a = Decimal::from_str(inv_a["expected_amount"].as_str().unwrap()).unwrap();
+        let amt_b = Decimal::from_str(inv_b["expected_amount"].as_str().unwrap()).unwrap();
+        assert!(
+            amt_a > Decimal::from(10) && amt_a <= Decimal::from_str("10.05").unwrap(),
+            "TreasuryAmount must allocate a random non-zero suffix in (10, 10.05], got {amt_a}"
+        );
+        assert!(
+            amt_b > Decimal::from(10) && amt_b <= Decimal::from_str("10.05").unwrap(),
+            "TreasuryAmount must allocate a random non-zero suffix in (10, 10.05], got {amt_b}"
+        );
+        assert_ne!(amt_a, amt_b);
         assert!(inv_a.get("derivation_index").is_none());
 
         // 2. Larger order (50 USD > 25) stays on per-order watch-only HD derived address
@@ -3796,5 +3862,46 @@ mod tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[test]
+    fn resolve_client_ip_resists_obs_text_and_xff_spoofing_and_csv_blocks_lf_formula() {
+        use axum::http::HeaderValue;
+        let peer: SocketAddr = "10.0.0.5:43210".parse().unwrap();
+        let trusted = vec!["10.0.0.0/8".to_string()];
+
+        // 1. obs-text byte (0x80) in attacker prefix MUST NOT drop proxy-appended real IP or fall back to X-Real-IP
+        let mut h1 = HeaderMap::new();
+        h1.insert(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\x80evil, 198.51.100.77").unwrap(),
+        );
+        h1.insert("x-real-ip", HeaderValue::from_static("1.1.1.1"));
+        assert_eq!(resolve_client_ip(peer, &h1, &trusted), "198.51.100.77");
+
+        // 2. Multiple XFF headers where last header has obs-text + real IP: real IP wins, not spoofed first header
+        let mut h2 = HeaderMap::new();
+        h2.append("x-forwarded-for", HeaderValue::from_static("2.2.2.2"));
+        h2.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\x80bad, 198.51.100.88:55555").unwrap(),
+        );
+        assert_eq!(resolve_client_ip(peer, &h2, &trusted), "198.51.100.88");
+
+        // 3. Unparseable rightmost XFF hop fails closed to peer IP (never trusts earlier spoofed entry or X-Real-IP)
+        let mut h3 = HeaderMap::new();
+        h3.insert("x-forwarded-for", HeaderValue::from_static("2.2.2.2, garbage"));
+        h3.insert("x-real-ip", HeaderValue::from_static("3.3.3.3"));
+        assert_eq!(resolve_client_ip(peer, &h3, &trusted), "10.0.0.5");
+
+        // 4. Multiple X-Real-IP headers use the LAST (proxy-appended) value, and bracketed IPv6 works
+        let mut h4 = HeaderMap::new();
+        h4.append("x-real-ip", HeaderValue::from_static("9.9.9.9"));
+        h4.append("x-real-ip", HeaderValue::from_static("[2001:db8:1:2::99]"));
+        assert_eq!(resolve_client_ip(peer, &h4, &trusted), "2001:db8:1:2::/64");
+
+        // 5. CSV formula injection guard catches LF + formula and pipe prefixes
+        assert!(csv_escape("\n=HYPERLINK(\"http://evil\")").starts_with("\"'"));
+        assert!(csv_escape("  |cmd").starts_with('\''));
     }
 }

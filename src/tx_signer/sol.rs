@@ -249,6 +249,31 @@ pub async fn sign_and_broadcast_sol(
     fee_payer_key: &SecretKeyBytes,
     dry_run: bool,
 ) -> Result<SignedTxReceipt, SignerError> {
+    sign_and_broadcast_sol_with_ata_creation(
+        http,
+        rpc_urls,
+        intent,
+        authority_key,
+        fee_payer_key,
+        dry_run,
+        true,
+    )
+    .await
+}
+
+/// Signs and broadcasts a Solana SOL or SPL transfer with explicit control over whether
+/// `CreateAssociatedTokenAccountIdempotent` is included.
+/// Omitting ATA creation when the signer already verified `dst_ata` exists closes the
+/// `CloseAccount` TOCTOU and pre-funded System-Account rent-harvesting bypasses completely.
+pub async fn sign_and_broadcast_sol_with_ata_creation(
+    http: &Client,
+    rpc_urls: &[String],
+    intent: &TransferIntent,
+    authority_key: &SecretKeyBytes,
+    fee_payer_key: &SecretKeyBytes,
+    dry_run: bool,
+    create_ata_if_missing: bool,
+) -> Result<SignedTxReceipt, SignerError> {
     let from_address = sol_address_from_key(authority_key);
     let fee_payer_address = sol_address_from_key(fee_payer_key);
     let verified_urls = verify_sol_rpc_urls_network(http, rpc_urls, intent.network).await?;
@@ -293,43 +318,46 @@ pub async fn sign_and_broadcast_sol(
         let src_ata_pk = decode_pubkey32(&src_ata)?;
         let dst_ata_pk = decode_pubkey32(&dst_ata)?;
 
-        // 1. CreateAssociatedTokenAccountIdempotent (data = [1]): safely creates recipient ATA if missing
-        instructions.push(Instruction {
-            program_id: ata_prog,
-            accounts: vec![
-                AccountMeta {
-                    pubkey: fee_payer_pk,
-                    is_signer: true,
-                    is_writable: true,
-                },
-                AccountMeta {
-                    pubkey: dst_ata_pk,
-                    is_signer: false,
-                    is_writable: true,
-                },
-                AccountMeta {
-                    pubkey: to_pk,
-                    is_signer: false,
-                    is_writable: false,
-                },
-                AccountMeta {
-                    pubkey: mint_pk,
-                    is_signer: false,
-                    is_writable: false,
-                },
-                AccountMeta {
-                    pubkey: sys_prog,
-                    is_signer: false,
-                    is_writable: false,
-                },
-                AccountMeta {
-                    pubkey: token_prog,
-                    is_signer: false,
-                    is_writable: false,
-                },
-            ],
-            data: vec![1u8],
-        });
+        // 1. CreateAssociatedTokenAccountIdempotent (data = [1]): ONLY included when explicitly budgeted
+        //    so a CloseAccount TOCTOU or pre-funded System-Program PDA can never silently drain SOL rent.
+        if create_ata_if_missing {
+            instructions.push(Instruction {
+                program_id: ata_prog,
+                accounts: vec![
+                    AccountMeta {
+                        pubkey: fee_payer_pk,
+                        is_signer: true,
+                        is_writable: true,
+                    },
+                    AccountMeta {
+                        pubkey: dst_ata_pk,
+                        is_signer: false,
+                        is_writable: true,
+                    },
+                    AccountMeta {
+                        pubkey: to_pk,
+                        is_signer: false,
+                        is_writable: false,
+                    },
+                    AccountMeta {
+                        pubkey: mint_pk,
+                        is_signer: false,
+                        is_writable: false,
+                    },
+                    AccountMeta {
+                        pubkey: sys_prog,
+                        is_signer: false,
+                        is_writable: false,
+                    },
+                    AccountMeta {
+                        pubkey: token_prog,
+                        is_signer: false,
+                        is_writable: false,
+                    },
+                ],
+                data: vec![1u8],
+            });
+        }
 
         // 2. SPL Token TransferChecked (instruction tag = 12, amount u64 LE, decimals u8)
         let mut data = Vec::with_capacity(10);
@@ -541,24 +569,75 @@ pub async fn check_sol_tx_confirmation(
         });
     }
 
+    let finalized = entry.get("confirmationStatus").and_then(Value::as_str) == Some("finalized");
+
+    // Gate on-chain failure finalization behind `"finalized"` commitment so a non-finalized fork
+    // error cannot mark a payout Failed while the tx later succeeds on the canonical fork.
     if let Some(err) = entry.get("err")
         && !err.is_null()
     {
+        if finalized {
+            return Ok(TxConfirmation {
+                confirmed: false,
+                failed_on_chain: true,
+                fee_atomic: None,
+                error: Some(format!("Solana tx failed on-chain (finalized): {err}")),
+            });
+        }
         return Ok(TxConfirmation {
             confirmed: false,
-            failed_on_chain: true,
+            failed_on_chain: false,
             fee_atomic: None,
-            error: Some(format!("Solana tx failed on-chain: {err}")),
+            error: None,
         });
     }
 
-    let finalized = entry.get("confirmationStatus").and_then(Value::as_str) == Some("finalized");
     Ok(TxConfirmation {
         confirmed: finalized,
         failed_on_chain: false,
         fee_atomic: None,
         error: None,
     })
+}
+
+/// Verifies whether `pubkey` is ALREADY an initialized classic SPL Token Account (`owner == TOKEN_PROGRAM_ID`
+/// and decoded account data length == 165 bytes).
+/// Rejects pre-funded 0-byte System Program accounts at the deterministic ATA PDA so attackers cannot
+/// fool `CreateAssociatedTokenAccountIdempotent` into topping up ~0.00115 SOL untracked.
+pub async fn sol_spl_ata_initialized(
+    http: &Client,
+    rpc_urls: &[String],
+    pubkey: &str,
+) -> Result<bool, SignerError> {
+    let val = sol_rpc_call(
+        http,
+        rpc_urls,
+        "getAccountInfo",
+        json!([pubkey, { "encoding": "base64", "commitment": "confirmed" }]),
+    )
+    .await?;
+    let Some(acct) = val.get("value").filter(|v| !v.is_null()) else {
+        return Ok(false);
+    };
+    let owner_ok = acct.get("owner").and_then(Value::as_str) == Some(TOKEN_PROGRAM_ID);
+    if !owner_ok {
+        return Ok(false);
+    }
+    let Some(data_arr) = acct.get("data").and_then(Value::as_array) else {
+        return Ok(false);
+    };
+    if data_arr.get(1).and_then(Value::as_str) != Some("base64") {
+        return Ok(false);
+    }
+    let data_b64 = data_arr
+        .first()
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    // Classic SPL Token Account layout is strictly 165 bytes (55 * 3 bytes => exactly 220 base64 chars, no padding)
+    let is_valid_b64_char = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
+    let decoded_len_is_165 = data_b64.len() == 220 && data_b64.bytes().all(is_valid_b64_char);
+    Ok(decoded_len_is_165)
 }
 
 pub async fn verify_sol_rpc_urls_network(

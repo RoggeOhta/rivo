@@ -207,6 +207,10 @@ pub struct PayoutPolicy {
     /// Require destination_allowlist to be non-empty (recommended on mainnet for sweeps/treasury ops)
     #[serde(default)]
     pub require_allowlist: bool,
+    /// Optional per-asset minimum single-payout floor in human decimal units (e.g. {"USDC": "1"}).
+    /// Prevents micro-unit token payouts from draining hot-wallet gas or Solana ATA rent.
+    #[serde(default)]
+    pub min_single_amount: HashMap<String, String>,
     /// Per-asset hard single-payout cap in human decimal units (e.g. {"USDT": "500", "ETH": "0.25"})
     #[serde(default)]
     pub max_single_amount: HashMap<String, String>,
@@ -237,6 +241,7 @@ impl PayoutPolicy {
             }
         }
         for (name, map) in [
+            ("min_single_amount", &self.min_single_amount),
             ("max_single_amount", &self.max_single_amount),
             ("max_daily_amount", &self.max_daily_amount),
             ("auto_approve_max_amount", &self.auto_approve_max_amount),
@@ -309,6 +314,12 @@ pub enum PolicyViolation {
     DestinationNotAllowlisted(String),
     #[error("payout policy requires a non-empty destination_allowlist")]
     EmptyRequiredAllowlist,
+    #[error("amount {amount} {asset} is below minimum single payout floor {limit} {asset}")]
+    BelowMinSingleLimit {
+        asset: String,
+        amount: String,
+        limit: String,
+    },
     #[error("amount {amount} {asset} exceeds single payout cap {limit} {asset}")]
     ExceedsSingleLimit {
         asset: String,
@@ -602,6 +613,20 @@ pub fn evaluate_payout_policy_dual_decimal(
         }
     })?;
 
+    // Enforce BOTH chain-qualified and asset-wide minimum payout floors using exact Decimal
+    // (never floor-rounded atomic units, which would weaken sub-atomic or fractional lower bounds).
+    let (min_chain, min_wide) =
+        lookup_both_asset_limits(&policy.min_single_amount, chain, &asset_upper, decimals)?;
+    for floor in [min_chain, min_wide].into_iter().flatten() {
+        if amount_dec < floor.1 {
+            return Err(PolicyViolation::BelowMinSingleLimit {
+                asset: asset_upper,
+                amount: amount_atomic.format_decimal(decimals),
+                limit: floor.2,
+            });
+        }
+    }
+
     // Enforce BOTH chain-qualified and asset-wide single-payout caps if present
     let (single_chain, single_wide) =
         lookup_both_asset_limits(&policy.max_single_amount, chain, &asset_upper, decimals)?;
@@ -783,5 +808,25 @@ mod tests {
         let mut bad = PayoutPolicy::default();
         bad.max_daily_amount.insert("nosuchchain:USDT".into(), "100".into());
         assert!(bad.validate().is_err());
+
+        // min_single_amount must use exact Decimal comparison (sub-atomic floor like 1.0000005 must reject 1.000000)
+        let mut floor_policy = PayoutPolicy::default();
+        floor_policy
+            .min_single_amount
+            .insert("USDT".into(), "1.0000005".into());
+        let floor_err = evaluate_payout_policy_dual_decimal(
+            &floor_policy,
+            Chain::Eth,
+            "USDT",
+            6,
+            PayoutKind::Withdrawal,
+            "0x7169d38820dfd117c3fa1f22a697dba58d90ba06",
+            AtomicAmount(1_000_000),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(floor_err, PolicyViolation::BelowMinSingleLimit { .. }));
     }
 }

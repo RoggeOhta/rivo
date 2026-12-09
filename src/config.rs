@@ -236,25 +236,29 @@ impl SignerAppConfig {
         let mut cfg: SignerAppConfig = toml::from_str(&raw)
             .map_err(|e| DomainError::InvalidInput(format!("invalid signer TOML config: {e}")))?;
 
-        if let Ok(v) = std::env::var("RIVO_SIGNER_KEY")
-            && !v.trim().is_empty()
-        {
-            cfg.signer_key = v;
+        if let Ok(v) = std::env::var("RIVO_SIGNER_KEY") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.signer_key = trimmed.to_string();
+            }
         }
-        if let Ok(v) = std::env::var("RIVO_GATEWAY_URL")
-            && !v.trim().is_empty()
-        {
-            cfg.gateway_url = v;
+        if let Ok(v) = std::env::var("RIVO_GATEWAY_URL") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.gateway_url = trimmed.to_string();
+            }
         }
-        if let Ok(v) = std::env::var("RIVO_TRON_API_KEY")
-            && !v.trim().is_empty()
-        {
-            cfg.rpc.tron_api_key = v;
+        if let Ok(v) = std::env::var("RIVO_TRON_API_KEY") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.rpc.tron_api_key = trimmed.to_string();
+            }
         }
-        if let Ok(v) = std::env::var("RIVO_HTTP_USER_AGENT")
-            && !v.trim().is_empty()
-        {
-            cfg.http_user_agent = v;
+        if let Ok(v) = std::env::var("RIVO_HTTP_USER_AGENT") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.http_user_agent = trimmed.to_string();
+            }
         }
 
         if cfg.gateway_url.trim().is_empty() {
@@ -271,9 +275,13 @@ impl SignerAppConfig {
             ));
         }
         if cfg.network == Network::Mainnet {
-            if cfg.signer_key.starts_with("dev-") || cfg.signer_key.len() < 16 {
+            let trimmed_sk = cfg.signer_key.trim();
+            if trimmed_sk.len() < 16
+                || trimmed_sk.len() != cfg.signer_key.len()
+                || trimmed_sk.to_ascii_lowercase().starts_with("dev-")
+            {
                 return Err(DomainError::InvalidInput(
-                    "mainnet signer refused to start: signer_key must be >= 16 chars and not dev-*"
+                    "mainnet signer refused to start: signer_key must be >= 16 trimmed chars with no surrounding whitespace and not dev-*"
                         .into(),
                 ));
             }
@@ -972,8 +980,14 @@ impl AppConfig {
             .map_err(|e| DomainError::InvalidInput(format!("invalid TOML config: {e}")))?;
 
         // Allow non-empty environment variables to override sensitive configuration values
-        // (ignoring empty strings prevents Docker Compose `${VAR:-}` placeholders from clobbering TOML values)
-        let non_empty_env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        // (ignoring empty strings prevents Docker Compose `${VAR:-}` placeholders from clobbering TOML values;
+        // trimming strips accidental trailing newlines from secret files or env managers).
+        let non_empty_env = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
         if let Some(v) = non_empty_env("RIVO_BIND") {
             cfg.server.bind = v;
         }
@@ -1032,6 +1046,17 @@ impl AppConfig {
             {
                 cfg.server.headless = false;
             }
+        }
+
+        // Normalize EPay channel keys to lowercase so `[epay.channels.USDT_TRC20]` matches lowercased `type`
+        if !cfg.epay.channels.is_empty() {
+            let normalized = cfg
+                .epay
+                .channels
+                .into_iter()
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+                .collect();
+            cfg.epay.channels = normalized;
         }
 
         cfg.validate()?;
@@ -1210,6 +1235,17 @@ impl AppConfig {
                     "chains.tron.api_urls cannot be empty when enabled".into(),
                 ));
             }
+            if self.chains.tron.address_mode == AddressMode::Derived
+                && self.chains.tron.xpub.trim().is_empty()
+            {
+                return Err(DomainError::InvalidInput(
+                    "chains.tron.xpub cannot be empty when enabled in derived mode".into(),
+                ));
+            }
+            if !self.chains.tron.xpub.trim().is_empty() {
+                crate::crypto::validate_xpub(&self.chains.tron.xpub, false)
+                    .map_err(|e| DomainError::InvalidInput(format!("chains.tron.xpub: {e}")))?;
+            }
             if let Some(ref tr) = self.chains.tron.treasury_address
                 && !tr.trim().is_empty()
                 && !crate::crypto::validate_tron_address(tr)
@@ -1350,30 +1386,36 @@ impl AppConfig {
             const SAMPLE_XMR_VIEW: &str =
                 "2222222222222222222222222222222222222222222222222222222222222202";
 
+            let is_weak_secret = |s: &str, dev_prefix: &str| -> bool {
+                let t = s.trim();
+                t.len() < 16
+                    || t.len() != s.len()
+                    || t.to_ascii_lowercase().starts_with(dev_prefix)
+            };
+
             if self
                 .server
                 .all_api_keys()
                 .iter()
-                .any(|k| k.starts_with("dev-") || k.len() < 16)
+                .any(|k| is_weak_secret(k, "dev-"))
                 || self
                     .server
                     .all_admin_keys()
                     .iter()
-                    .any(|k| k.starts_with("dev-") || k.len() < 16)
+                    .any(|k| is_weak_secret(k, "dev-"))
                 || self
                     .server
                     .all_webhook_secrets()
                     .iter()
-                    .any(|s| s.starts_with("whsec_dev") || s.len() < 16)
+                    .any(|s| is_weak_secret(s, "whsec_dev"))
             {
                 return Err(DomainError::InvalidInput(
-                    "mainnet refused to start: api_key/admin_key/webhook_secret must be >= 16 chars and not default dev-*".into(),
+                    "mainnet refused to start: api_key/admin_key/webhook_secret must be >= 16 trimmed chars with no surrounding whitespace and not default dev-*".into(),
                 ));
             }
-            if self.epay.enabled && (self.epay.key.starts_with("dev-") || self.epay.key.len() < 16)
-            {
+            if self.epay.enabled && is_weak_secret(&self.epay.key, "dev-") {
                 return Err(DomainError::InvalidInput(
-                    "mainnet refused to start: epay.key must be >= 16 chars and not default dev-*"
+                    "mainnet refused to start: epay.key must be >= 16 trimmed chars with no surrounding whitespace and not default dev-*"
                         .into(),
                 ));
             }
@@ -1382,22 +1424,31 @@ impl AppConfig {
                     .payouts
                     .all_signer_keys()
                     .iter()
-                    .any(|k| k.starts_with("dev-") || k.len() < 16)
+                    .any(|k| is_weak_secret(k, "dev-"))
                 {
                     return Err(DomainError::InvalidInput(
-                        "mainnet refused to start: payouts.signer_key must be >= 16 chars and not default dev-*".into(),
+                        "mainnet refused to start: payouts.signer_key must be >= 16 trimmed chars with no surrounding whitespace and not default dev-*".into(),
                     ));
                 }
-                if (self.payouts.policy.max_single_amount.is_empty()
-                    || self.payouts.policy.max_daily_amount.is_empty())
-                    && !self.payouts.policy.require_allowlist
-                {
+                let has_single_cap = self
+                    .payouts
+                    .policy
+                    .max_single_amount
+                    .values()
+                    .any(|v| !v.trim().is_empty());
+                let has_daily_cap = self
+                    .payouts
+                    .policy
+                    .max_daily_amount
+                    .values()
+                    .any(|v| !v.trim().is_empty());
+                if (!has_single_cap || !has_daily_cap) && !self.payouts.policy.require_allowlist {
                     return Err(DomainError::InvalidInput(
-                        "mainnet refused to start: payouts.enabled = true requires max_single_amount + max_daily_amount caps or require_allowlist = true".into(),
+                        "mainnet refused to start: payouts.enabled = true requires non-empty max_single_amount + max_daily_amount caps or require_allowlist = true".into(),
                     ));
                 }
             }
-            // Validate trusted_proxies entries (IP literals or CIDR subnets; never wildcard '*' on mainnet)
+            // Validate trusted_proxies entries (IP literals or CIDR subnets; never wildcard '*' or /0 on mainnet)
             for proxy in &self.server.trusted_proxies {
                 let trimmed = proxy.trim();
                 if trimmed == "*" {
@@ -1407,16 +1458,19 @@ impl AppConfig {
                 }
                 if !crate::security::is_valid_ip_or_cidr(trimmed) {
                     return Err(DomainError::InvalidInput(format!(
-                        "invalid server.trusted_proxies entry: '{trimmed}' (expected IP address or CIDR like 10.0.0.0/8)"
+                        "invalid server.trusted_proxies entry: '{trimmed}' (expected IP address or non-/0 CIDR like 10.0.0.0/8)"
                     )));
                 }
             }
-            // Enforce strict key separation across roles on mainnet (never reuse api_key / admin_key / webhook_secret / signer_key / epay.key)
-            let api_keys = self.server.all_api_keys();
-            let admin_keys = self.server.all_admin_keys();
-            let wh_secrets = self.server.all_webhook_secrets();
+            // Enforce strict key separation across roles on mainnet (canonical trimmed comparison so whitespace cannot bypass)
+            let trim_vec = |v: Vec<String>| -> Vec<String> {
+                v.into_iter().map(|s| s.trim().to_string()).collect()
+            };
+            let api_keys = trim_vec(self.server.all_api_keys());
+            let admin_keys = trim_vec(self.server.all_admin_keys());
+            let wh_secrets = trim_vec(self.server.all_webhook_secrets());
             let signer_keys = if self.payouts.enabled {
-                self.payouts.all_signer_keys()
+                trim_vec(self.payouts.all_signer_keys())
             } else {
                 Vec::new()
             };
@@ -1444,16 +1498,34 @@ impl AppConfig {
                 }
             }
             for (chain, evm_cfg) in self.chains.evm_configs() {
-                if evm_cfg.enabled && evm_cfg.xpub.trim() == SAMPLE_XPUB {
-                    return Err(DomainError::InvalidInput(format!(
-                        "mainnet refused to start: replace sample chains.{chain}.xpub"
-                    )));
+                if evm_cfg.enabled {
+                    if evm_cfg.xpub.trim() == SAMPLE_XPUB {
+                        return Err(DomainError::InvalidInput(format!(
+                            "mainnet refused to start: replace sample chains.{chain}.xpub"
+                        )));
+                    }
+                    if !evm_cfg.xpub.trim().is_empty() {
+                        crate::crypto::validate_xpub(&evm_cfg.xpub, true).map_err(|e| {
+                            DomainError::InvalidInput(format!(
+                                "mainnet refused to start: chains.{chain}.xpub: {e}"
+                            ))
+                        })?;
+                    }
                 }
             }
-            if self.chains.tron.enabled && self.chains.tron.xpub.trim() == SAMPLE_XPUB {
-                return Err(DomainError::InvalidInput(
-                    "mainnet refused to start: replace sample chains.tron.xpub".into(),
-                ));
+            if self.chains.tron.enabled {
+                if self.chains.tron.xpub.trim() == SAMPLE_XPUB {
+                    return Err(DomainError::InvalidInput(
+                        "mainnet refused to start: replace sample chains.tron.xpub".into(),
+                    ));
+                }
+                if !self.chains.tron.xpub.trim().is_empty() {
+                    crate::crypto::validate_xpub(&self.chains.tron.xpub, true).map_err(|e| {
+                        DomainError::InvalidInput(format!(
+                            "mainnet refused to start: chains.tron.xpub: {e}"
+                        ))
+                    })?;
+                }
             }
             if self.chains.sol.enabled
                 && self.chains.sol.treasury_address.trim() == "11111111111111111111111111111111"
@@ -1751,6 +1823,32 @@ mod tests {
         assert!(
             err3.contains("must not reuse the same secret"),
             "unexpected mainnet err: {err3}"
+        );
+
+        // Mainnet refuses whitespace-padded secrets and empty-string payout caps
+        let mut cfg4 = cfg3.clone();
+        cfg4.server.admin_key = "prod_admin_secret_value_123456".into();
+        cfg4.server.api_key = "   dev-padded-key   ".into();
+        assert!(cfg4.validate().is_err());
+
+        let mut cfg5 = cfg3.clone();
+        cfg5.server.admin_key = "prod_admin_secret_value_123456".into();
+        cfg5.payouts.enabled = true;
+        cfg5.payouts.signer_key = "prod_signer_secret_value_123456".into();
+        cfg5.payouts.policy.require_allowlist = false;
+        cfg5.payouts.policy.max_single_amount.clear();
+        cfg5.payouts.policy.max_daily_amount.clear();
+        cfg5.payouts
+            .policy
+            .max_single_amount
+            .insert("USDT".into(), "".into());
+        cfg5.payouts
+            .policy
+            .max_daily_amount
+            .insert("USDT".into(), "   ".into());
+        assert!(
+            cfg5.validate().is_err(),
+            "empty-string payout caps must NOT bypass mainnet cap requirement"
         );
     }
 }

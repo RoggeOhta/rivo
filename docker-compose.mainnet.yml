@@ -14,8 +14,10 @@
 services:
   rivo:
     container_name: rivo-mainnet
+    pids_limit: 256
+    mem_limit: 1g
     environment:
-      RIVO_CONFIG: "/app/config.mainnet.toml"
+      RIVO_CONFIG: "/app/config.toml"
       RIVO_DB_PATH: "/app/data/rivo-mainnet.db"
       RIVO_HEADLESS: "${RIVO_HEADLESS:-true}"
       RIVO_API_KEY: "${RIVO_API_KEY:?RIVO_API_KEY must be set for mainnet}"
@@ -29,7 +31,7 @@ services:
     volumes:
       # Dedicated mainnet volume completely isolated from testnet `rivo-data`
       - rivo-mainnet-data:/app/data
-      - ./config.mainnet.toml:/app/config.mainnet.toml:ro
+      - ./config.mainnet.toml:/app/config.toml:ro
 
 volumes:
   rivo-mainnet-data:

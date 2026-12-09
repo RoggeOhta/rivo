@@ -80,6 +80,39 @@ impl AtomicAmount {
             .map_err(|_| DomainError::Overflow("atomic amount exceeds Decimal 96-bit mantissa".into()))
     }
 
+    /// Parse a decimal crypto amount string into atomic units without silent rounding (required for outgoing payouts).
+    /// Rejects inputs with fractional precision exceeding `decimals` so outgoing transfers never silently overpay.
+    pub fn parse_decimal_exact(input: &str, decimals: u8) -> Result<Self, DomainError> {
+        let dec = Decimal::from_str(input.trim())
+            .map_err(|_| DomainError::InvalidInput(format!("invalid decimal amount: {input}")))?;
+        Self::from_decimal_exact(dec, decimals)
+    }
+
+    /// Convert a positive Decimal crypto amount to atomic units strictly without rounding.
+    pub fn from_decimal_exact(amount: Decimal, decimals: u8) -> Result<Self, DomainError> {
+        if amount <= Decimal::ZERO {
+            return Err(DomainError::InvalidInput("amount must be positive".into()));
+        }
+        let scale = pow10_decimal(decimals)?;
+        let scaled = amount
+            .checked_mul(scale)
+            .ok_or_else(|| DomainError::Overflow("decimal scaling overflow".into()))?;
+        if !scaled.fract().is_zero() {
+            return Err(DomainError::InvalidInput(format!(
+                "amount exceeds asset precision ({decimals} decimals)"
+            )));
+        }
+        let atomic = scaled
+            .to_u128()
+            .ok_or_else(|| DomainError::Overflow("atomic amount exceeds u128".into()))?;
+        if atomic == 0 {
+            return Err(DomainError::InvalidInput(
+                "amount must be at least 1 atomic unit".into(),
+            ));
+        }
+        Ok(Self(atomic))
+    }
+
     /// Parse a decimal crypto amount string into atomic units (rounding up at precision)
     pub fn parse_decimal_ceil(input: &str, decimals: u8) -> Result<Self, DomainError> {
         let dec = Decimal::from_str(input.trim())
@@ -206,5 +239,16 @@ mod tests {
             AtomicAmount(123_456_789).to_decimal(6).unwrap(),
             Decimal::from_str("123.456789").unwrap()
         );
+    }
+
+    #[test]
+    fn parse_decimal_exact_rejects_sub_atomic_overpayment() {
+        assert_eq!(
+            AtomicAmount::parse_decimal_exact("10.123456", 6).unwrap().0,
+            10_123_456
+        );
+        assert!(AtomicAmount::parse_decimal_exact("10.0000001", 6).is_err());
+        assert!(AtomicAmount::parse_decimal_exact("0.00000001", 6).is_err());
+        assert!(AtomicAmount::parse_decimal_exact("0", 6).is_err());
     }
 }

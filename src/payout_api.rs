@@ -230,7 +230,8 @@ async fn create_payout_core(
         .resolve_asset(chain, asset_sym)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    let amount_atomic = AtomicAmount::parse_decimal_ceil(amount_str.trim(), asset.decimals)
+    // Outgoing payouts require exact atomic precision (never silently round UP and overpay)
+    let amount_atomic = AtomicAmount::parse_decimal_exact(amount_str.trim(), asset.decimals)
         .map_err(|e| ApiError::bad_request(format!("invalid payout amount: {e}")))?;
 
     if let Some(ref key) = idempotency_key
@@ -650,9 +651,15 @@ async fn admin_requeue_payout(
     let now = Utc::now().timestamp();
     let payout = state
         .storage
-        .requeue_expired_leased_payout(state.cfg.server.network, &id, now)
+        .requeue_expired_leased_payout(
+            state.cfg.server.network,
+            &id,
+            &state.cfg.payouts.policy,
+            now,
+        )
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(ApiError::conflict)?
         .ok_or_else(|| {
             ApiError::conflict(format!(
                 "payout {id} not found or cannot be requeued (must be expired `leased` with no tx_hash)"

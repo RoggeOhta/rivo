@@ -232,10 +232,11 @@ async fn run_server(config_path: PathBuf) -> Result<(), Box<dyn std::error::Erro
         .user_agent(cfg.server.http_user_agent())
         .build()?;
 
-    // Dedicated no-redirect HTTP client for outbound webhooks to prevent 3xx redirect SSRF bypasses
+    // Dedicated no-redirect, no-proxy HTTP client for outbound webhooks to prevent 3xx redirect SSRF & proxy interception
     let webhook_http = Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .pool_max_idle_per_host(4)
         .user_agent(cfg.server.http_user_agent())
         .build()?;
@@ -278,6 +279,7 @@ async fn run_server(config_path: PathBuf) -> Result<(), Box<dyn std::error::Erro
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let watcher_handle = tokio::spawn(run_watcher_loop(watcher_ctx, shutdown_rx.clone()));
     let webhook_handle = tokio::spawn(run_webhook_dispatcher(
+        cfg.server.network,
         storage.clone(),
         webhook_http,
         cfg.server.all_webhook_secrets(),

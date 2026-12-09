@@ -18,8 +18,8 @@ use tokio::sync::RwLock;
 use tracing::warn;
 
 const MAX_SOL_TX_CACHE: usize = 2048;
-const MAX_SOL_TREASURY_PAGES: usize = 5;
-const MAX_SOL_DERIVED_PAGES: usize = 2;
+const MAX_SOL_TREASURY_PAGES: usize = 10;
+const MAX_SOL_DERIVED_PAGES: usize = 5;
 pub(crate) const SOL_MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 
 type FinalizedTxCache = HashMap<(String, String), Option<ObservedTransfer>>;
@@ -353,9 +353,9 @@ impl ChainAdapter for SolAdapter {
 
         for inv in invoices {
             let (limit, max_pages) = if inv.address_mode == AddressMode::TreasuryAmount {
-                (50usize, MAX_SOL_TREASURY_PAGES)
+                (200usize, MAX_SOL_TREASURY_PAGES)
             } else {
-                (20usize, MAX_SOL_DERIVED_PAGES)
+                (100usize, MAX_SOL_DERIVED_PAGES)
             };
             if !sigs_cache.contains_key(&inv.watch_address) {
                 let min_ts = *oldest_min_ts
@@ -372,12 +372,14 @@ impl ChainAdapter for SolAdapter {
                 if sig.err.is_some() {
                     continue;
                 }
-                // Filter historical txs predating invoice creation (tighter bound for reused treasury_amount addresses)
+                // Filter historical txs predating invoice creation; zero retroactive lookback
+                // for TreasuryAmount so pre-existing unmatched deposits cannot be hijacked.
                 if inv.address_mode == AddressMode::TreasuryAmount {
                     let Some(bt) = sig.block_time else {
                         continue;
                     };
-                    if bt < inv.created_at - 5 {
+                    // Strict `bt > inv.created_at` prevents same-second 400ms-slot already-mined hijacks
+                    if bt <= inv.created_at {
                         continue;
                     }
                 } else if let Some(bt) = sig.block_time
@@ -420,14 +422,17 @@ impl ChainAdapter for SolAdapter {
                     continue;
                 }
 
-                let credited =
-                    extract_sol_credit(&tx_val, &inv.deposit_address, inv.contract.as_deref());
+                let (credited, output_index) = extract_sol_credit_with_index(
+                    &tx_val,
+                    &inv.deposit_address,
+                    inv.contract.as_deref(),
+                );
                 let matches_amount = inv.address_mode != AddressMode::TreasuryAmount
                     || credited == inv.expected_atomic.0;
                 let obs = if credited > 0 && matches_amount {
                     Some(ObservedTransfer {
                         tx_hash: sig.signature.clone(),
-                        output_index: 0,
+                        output_index,
                         amount: AtomicAmount(credited),
                         block_height: Some(sig.slot as i64),
                         block_hash: None,
@@ -495,18 +500,18 @@ impl ChainAdapter for SolAdapter {
                     "Solana transaction missing blockTime for shared-treasury verification".into(),
                 ));
             };
-            let skew = if invoice.address_mode == AddressMode::TreasuryAmount {
-                5
+            let predates = if invoice.address_mode == AddressMode::TreasuryAmount {
+                bt <= invoice.created_at
             } else {
-                30
+                bt < invoice.created_at - 30
             };
-            if bt < invoice.created_at - skew {
+            if predates {
                 return Err(ChainError::Permanent(
                     "Solana transaction predates this shared-treasury invoice".into(),
                 ));
             }
         }
-        let credited = extract_sol_credit(
+        let (credited, output_index) = extract_sol_credit_with_index(
             &tx_val,
             &invoice.deposit_address,
             invoice.contract.as_deref(),
@@ -522,7 +527,7 @@ impl ChainAdapter for SolAdapter {
         let slot = tx_val.get("slot").and_then(Value::as_u64).unwrap_or(0) as i64;
         Ok(vec![ObservedTransfer {
             tx_hash: tx_sig.to_string(),
-            output_index: 0,
+            output_index,
             amount: AtomicAmount(credited),
             block_height: Some(slot),
             block_hash: None,
@@ -585,12 +590,18 @@ fn collect_all_sol_account_keys<'a>(tx: &'a Value, meta: &'a Value) -> Vec<&'a s
     keys
 }
 
-fn extract_sol_credit(tx: &Value, recipient_owner: &str, mint: Option<&str>) -> u128 {
+/// Extracts credited amount and unique per-recipient/per-ATA `accountIndex` (`output_index`)
+/// so batched CEX withdrawals crediting multiple invoices in one Solana tx never collide on `output_index = 0`.
+fn extract_sol_credit_with_index(
+    tx: &Value,
+    recipient_owner: &str,
+    mint: Option<&str>,
+) -> (u128, i64) {
     let Some(meta) = tx.get("meta") else {
-        return 0;
+        return (0, 0);
     };
     if !meta.get("err").is_none_or(Value::is_null) {
-        return 0;
+        return (0, 0);
     }
 
     let all_keys = collect_all_sol_account_keys(tx, meta);
@@ -598,7 +609,7 @@ fn extract_sol_credit(tx: &Value, recipient_owner: &str, mint: Option<&str>) -> 
     match mint {
         None => {
             let Some(i) = all_keys.iter().position(|k| *k == recipient_owner) else {
-                return 0;
+                return (0, 0);
             };
             let pre = meta
                 .pointer(&format!("/preBalances/{i}"))
@@ -608,17 +619,20 @@ fn extract_sol_credit(tx: &Value, recipient_owner: &str, mint: Option<&str>) -> 
                 .pointer(&format!("/postBalances/{i}"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            u128::from(post.saturating_sub(pre))
+            (u128::from(post.saturating_sub(pre)), i as i64)
         }
         Some(mint_addr) => {
             const CLASSIC_SPL_TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
             // Fail-closed: canonical ATA derivation MUST succeed and accountIndex MUST resolve to it
             let Ok(expected_ata) = derive_solana_ata(recipient_owner, mint_addr) else {
-                return 0;
+                return (0, 0);
             };
             if all_keys.is_empty() {
-                return 0;
+                return (0, 0);
             }
+            let Some(ata_account_index) = all_keys.iter().position(|k| *k == expected_ata) else {
+                return (0, 0);
+            };
             let pre_list = meta
                 .get("preTokenBalances")
                 .and_then(Value::as_array)
@@ -659,9 +673,17 @@ fn extract_sol_credit(tx: &Value, recipient_owner: &str, mint: Option<&str>) -> 
                     })
                     .sum()
             };
-            sum_for(&post_list).saturating_sub(sum_for(&pre_list))
+            (
+                sum_for(&post_list).saturating_sub(sum_for(&pre_list)),
+                ata_account_index as i64,
+            )
         }
     }
+}
+
+#[cfg(test)]
+fn extract_sol_credit(tx: &Value, recipient_owner: &str, mint: Option<&str>) -> u128 {
+    extract_sol_credit_with_index(tx, recipient_owner, mint).0
 }
 
 #[cfg(test)]

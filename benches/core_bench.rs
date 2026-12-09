@@ -451,6 +451,7 @@ fn bench_domain_and_signing(c: &mut Criterion) {
         ],
         destination_allowlist: Vec::new(),
         require_allowlist: false,
+        min_single_amount: HashMap::new(),
         max_single_amount: HashMap::from([("USDT".into(), "500".into())]),
         max_daily_amount: HashMap::from([("USDT".into(), "2000".into())]),
         auto_approve_max_amount: HashMap::from([("USDT".into(), "25".into())]),

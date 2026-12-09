@@ -232,9 +232,10 @@ pub fn evaluate_invoice_state(
     let mut received = AtomicAmount::ZERO;
     let mut confirmed = AtomicAmount::ZERO;
     let mut max_conf: u64 = 0;
-    let mut min_active_conf: Option<u64> = None;
+    let mut min_confirmed_conf: Option<u64> = None;
     let mut has_in_block_payment = false;
     let mut active_payments: Vec<(i64, u128)> = Vec::new();
+    let mut confirmed_payments: Vec<(i64, u128)> = Vec::new();
 
     for p in payments {
         if p.status == PaymentStatus::Reorged {
@@ -243,20 +244,21 @@ pub fn evaluate_invoice_state(
         received = received.saturating_add(p.amount_atomic);
         if p.status == PaymentStatus::Confirmed {
             confirmed = confirmed.saturating_add(p.amount_atomic);
+            min_confirmed_conf = Some(match min_confirmed_conf {
+                Some(cur) => cur.min(p.confirmations),
+                None => p.confirmations,
+            });
+            confirmed_payments.push((p.observed_at, p.amount_atomic.0));
         }
         if p.confirmations > 0 || p.block_height.is_some() {
             has_in_block_payment = true;
         }
         max_conf = max_conf.max(p.confirmations);
-        min_active_conf = Some(match min_active_conf {
-            Some(cur) => cur.min(p.confirmations),
-            None => p.confirmations,
-        });
         active_payments.push((p.observed_at, p.amount_atomic.0));
     }
 
     let current_confirmations = if confirmed.0 > 0 {
-        min_active_conf.unwrap_or(max_conf)
+        min_confirmed_conf.unwrap_or(max_conf)
     } else {
         max_conf
     };
@@ -279,9 +281,10 @@ pub fn evaluate_invoice_state(
         .expected_atomic
         .min_accepted_with_tolerance(effective_tolerance_bps);
 
-    // Compute `funding_completed_at`: the timestamp of the payment where cumulative received_atomic
-    // FIRST reached `min_required`. Using `min(observed_at)` would allow a 1-atomic-unit dust
-    // transfer before `expires_at` to pin an expired fiat lock as "timely" and finish funding late.
+    // Compute `funding_completed_at` over active payments (for unconfirmed transitions) AND
+    // `confirmed_funding_completed_at` strictly over CONFIRMED payments so an unconfirmed/replaceable
+    // pre-expiry tx (e.g. low-fee mempool tx later double-spent) can never pin an expired fiat lock
+    // and let a post-expiry tx settle as timely `Paid`.
     active_payments.sort_by_key(|(ts, _)| *ts);
     let mut funding_completed_at: Option<i64> = None;
     let mut running_sum: u128 = 0;
@@ -296,14 +299,27 @@ pub fn evaluate_invoice_state(
         funding_completed_at = active_payments.last().map(|(ts, _)| *ts);
     }
 
+    confirmed_payments.sort_by_key(|(ts, _)| *ts);
+    let mut confirmed_funding_completed_at: Option<i64> = None;
+    let mut confirmed_running_sum: u128 = 0;
+    for (ts, amt) in &confirmed_payments {
+        confirmed_running_sum = confirmed_running_sum.saturating_add(*amt);
+        if confirmed_running_sum >= min_required.0 {
+            confirmed_funding_completed_at = Some(*ts);
+            break;
+        }
+    }
+
     let is_expired = now_ts > invoice.expires_at;
     let was_cancelled =
         invoice.status == InvoiceStatus::Cancelled || invoice.cancelled_at.is_some();
-    // Full funding completed strictly after expiry (or while already Expired/Underpaid/Pending) can never settle as normal `Paid`
+    // Full confirmed funding completed strictly after expiry (or while already Expired/Underpaid/Pending)
+    // can never settle as normal `Paid`.
     let arrived_after_expiry = is_expired
         && (invoice.status == InvoiceStatus::Expired
             || invoice.status == InvoiceStatus::Underpaid
             || invoice.status == InvoiceStatus::Pending
+            || confirmed_funding_completed_at.is_some_and(|t| t > invoice.expires_at)
             || funding_completed_at.is_some_and(|t| t > invoice.expires_at));
 
     let new_status = if confirmed.0 > 0 && confirmed >= min_required {
@@ -316,8 +332,10 @@ pub fn evaluate_invoice_state(
         // If all received funds are confirmed yet still below minimum (e.g. CEX withdrawal fee deduction), flag Underpaid immediately so the customer can top up without waiting for expiry
         let all_received_confirmed = confirmed == received && confirmed < min_required;
         if was_cancelled {
-            if received < min_required {
-                // Surface partial funds arriving on a cancelled invoice as Underpaid (while `cancelled_at` ensures it can NEVER become Paid)
+            if received < min_required || invoice.status == InvoiceStatus::Underpaid {
+                // Keep Underpaid while partial or top-up funds confirm on a cancelled invoice
+                // (avoid bouncing Underpaid -> Cancelled and emitting a spurious invoice.reorged).
+                // `cancelled_at` still guarantees settlement can ONLY reach LatePaid.
                 InvoiceStatus::Underpaid
             } else {
                 // Keep Cancelled until full deposit confirms -> LatePaid
@@ -330,7 +348,12 @@ pub fn evaluate_invoice_state(
                 // Never resurrect an Expired invoice into Detected/Confirming; wait for confirmation -> LatePaid
                 InvoiceStatus::Expired
             }
-        } else if (is_expired && received < min_required) || all_received_confirmed {
+        } else if (is_expired && received < min_required)
+            || all_received_confirmed
+            || (is_expired && invoice.status == InvoiceStatus::Underpaid)
+        {
+            // Keep expired Underpaid invoices in Underpaid while a late top-up confirms
+            // (avoid bouncing Underpaid -> Expired and emitting a duplicate invoice.expired).
             InvoiceStatus::Underpaid
         } else if is_expired {
             // Unconfirmed full payment whose funding completed after expiry stays Expired until confirmed -> LatePaid
@@ -356,13 +379,15 @@ pub fn evaluate_invoice_state(
         InvoiceStatus::Pending
     };
 
+    let funds_decreased =
+        received < invoice.received_atomic || confirmed < invoice.confirmed_atomic;
     let event = if new_status != invoice.status {
         match (invoice.status, new_status) {
             (
                 InvoiceStatus::Detected | InvoiceStatus::Confirming | InvoiceStatus::Underpaid,
                 InvoiceStatus::Pending,
-            )
-            | (InvoiceStatus::Underpaid, InvoiceStatus::Cancelled) => {
+            ) => Some(WebhookEventType::InvoiceReorged),
+            (InvoiceStatus::Underpaid, InvoiceStatus::Cancelled) if funds_decreased => {
                 Some(WebhookEventType::InvoiceReorged)
             }
             (_, InvoiceStatus::Detected) => Some(WebhookEventType::InvoiceDetected),
@@ -684,5 +709,51 @@ mod tests {
         let eval = evaluate_invoice_state(&inv, &[p], 600, 50);
         assert_eq!(eval.new_status, InvoiceStatus::Pending);
         assert_eq!(eval.event, Some(WebhookEventType::InvoiceReorged));
+    }
+
+    #[test]
+    fn unconfirmed_pre_expiry_tx_cannot_pin_post_expiry_confirmed_tx_as_paid() {
+        let mut inv = sample_invoice(100_000_000, InvoiceStatus::Confirming);
+        inv.expires_at = 1_000;
+        let mut tx1_unconf = sample_payment(100_000_000, 0, PaymentStatus::Detected);
+        tx1_unconf.tx_hash = "0xunconf_pre".into();
+        tx1_unconf.observed_at = 990;
+        let mut tx2_conf = sample_payment(100_000_000, 6, PaymentStatus::Confirmed);
+        tx2_conf.tx_hash = "0xconf_late".into();
+        tx2_conf.observed_at = 1_050;
+
+        let eval = evaluate_invoice_state(&inv, &[tx1_unconf, tx2_conf], 1_060, 50);
+        assert_eq!(
+            eval.new_status,
+            InvoiceStatus::LatePaid,
+            "post-expiry confirmed tx must settle as LatePaid even when an unconfirmed tx existed before expiry"
+        );
+        assert_eq!(eval.current_confirmations, 6);
+        assert_eq!(eval.event, Some(WebhookEventType::InvoiceLatePaid));
+    }
+
+    #[test]
+    fn cancelled_and_expired_underpaid_topups_avoid_spurious_reorg_and_duplicate_expired() {
+        let mut cancelled_under = sample_invoice(100_000_000, InvoiceStatus::Underpaid);
+        cancelled_under.cancelled_at = Some(500);
+        cancelled_under.received_atomic = AtomicAmount(40_000_000);
+        cancelled_under.confirmed_atomic = AtomicAmount(40_000_000);
+        let mut p1 = sample_payment(40_000_000, 6, PaymentStatus::Confirmed);
+        p1.tx_hash = "0xp1".into();
+        p1.observed_at = 600;
+        let mut p2 = sample_payment(60_000_000, 0, PaymentStatus::Detected);
+        p2.tx_hash = "0xp2".into();
+        p2.observed_at = 700;
+        let eval_c = evaluate_invoice_state(&cancelled_under, &[p1.clone(), p2.clone()], 710, 50);
+        assert_eq!(eval_c.new_status, InvoiceStatus::Underpaid);
+        assert_eq!(eval_c.event, None);
+
+        let mut expired_under = sample_invoice(100_000_000, InvoiceStatus::Underpaid);
+        expired_under.expires_at = 500;
+        expired_under.received_atomic = AtomicAmount(40_000_000);
+        expired_under.confirmed_atomic = AtomicAmount(40_000_000);
+        let eval_e = evaluate_invoice_state(&expired_under, &[p1, p2], 710, 50);
+        assert_eq!(eval_e.new_status, InvoiceStatus::Underpaid);
+        assert_eq!(eval_e.event, None);
     }
 }

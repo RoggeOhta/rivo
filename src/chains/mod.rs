@@ -12,7 +12,7 @@ use crate::storage::Storage;
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,6 +47,17 @@ pub trait ChainAdapter: Send + Sync {
         &self,
         invoices: &[Invoice],
     ) -> Result<HashMap<String, Vec<ObservedTransfer>>, ChainError>;
+
+    /// Extended batch check that also returns any invoice IDs whose per-invoice scan failed
+    /// (so the watcher passes `authoritative_scan = false` for those invoices instead of falsely
+    /// marking existing payments as reorged).
+    async fn check_invoices_checked(
+        &self,
+        invoices: &[Invoice],
+    ) -> Result<(HashMap<String, Vec<ObservedTransfer>>, HashSet<String>), ChainError> {
+        let obs = self.check_invoices(invoices).await?;
+        Ok((obs, HashSet::new()))
+    }
 
     /// Manual exception reconciliation: verify on-chain by tx_hash that the tx credits the target invoice address
     async fn verify_tx_for_invoice(

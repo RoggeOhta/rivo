@@ -40,10 +40,11 @@ impl AlertService {
         ssrf_policy: WebhookSsrfPolicy,
         user_agent: String,
     ) -> Self {
-        // Ensure alert webhook requests never follow HTTP redirects
+        // Ensure alert webhook requests never follow HTTP redirects or ambient HTTP_PROXY env vars
         let no_redirect_http = Client::builder()
             .timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .user_agent(&user_agent)
             .build()
             .unwrap_or(http);

@@ -8,7 +8,7 @@ use bip39::{Language, Mnemonic};
 use hmac::{Hmac, Mac};
 use sha2::Sha512;
 use std::str::FromStr;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 type HmacSha512 = Hmac<Sha512>;
 
@@ -201,18 +201,15 @@ pub fn derive_secp256k1_privkey_from_mnemonic(
 ) -> Result<SecretKeyBytes, SignerError> {
     let mnemonic = Mnemonic::parse_in_normalized(Language::English, mnemonic_words.trim())
         .map_err(|e| SignerError::Permanent(format!("invalid BIP-39 mnemonic: {e}")))?;
-    let mut seed = mnemonic.to_seed("");
+    let seed = Zeroizing::new(mnemonic.to_seed(""));
     let full_path = format!("{}/{}", path_prefix.trim_end_matches('/'), index);
     let path = DerivationPath::from_str(&full_path)
         .map_err(|e| SignerError::Permanent(format!("invalid derivation path {full_path}: {e}")))?;
-    let derived = XPrv::derive_from_path(&seed[..], &path);
-    seed.zeroize();
-    let xprv =
-        derived.map_err(|e| SignerError::Permanent(format!("BIP-32 derivation failed: {e}")))?;
-    let mut raw = xprv.to_bytes();
+    let xprv = XPrv::derive_from_path(&seed[..], &path)
+        .map_err(|e| SignerError::Permanent(format!("BIP-32 derivation failed: {e}")))?;
+    let raw = Zeroizing::new(xprv.to_bytes());
     let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&raw);
-    raw.zeroize();
+    bytes.copy_from_slice(&raw[..]);
     Ok(SecretKeyBytes(bytes))
 }
 
@@ -224,46 +221,36 @@ pub fn derive_sol_privkey_from_mnemonic(
 ) -> Result<SecretKeyBytes, SignerError> {
     let mnemonic = Mnemonic::parse_in_normalized(Language::English, mnemonic_words.trim())
         .map_err(|e| SignerError::Permanent(format!("invalid BIP-39 mnemonic: {e}")))?;
-    let mut seed = mnemonic.to_seed("");
-    let res = slip0010_derive_ed25519(&seed, &[44, 501, index, 0]);
-    seed.zeroize();
-    res.map(SecretKeyBytes)
+    let seed = Zeroizing::new(mnemonic.to_seed(""));
+    slip0010_derive_ed25519(&seed[..], &[44, 501, index, 0]).map(SecretKeyBytes)
 }
 
 fn slip0010_derive_ed25519(seed: &[u8], hardened_path: &[u32]) -> Result<[u8; 32], SignerError> {
     let mut mac = HmacSha512::new_from_slice(b"ed25519 seed")
         .map_err(|_| SignerError::Permanent("hmac init failed".into()))?;
     mac.update(seed);
-    let mut i = mac.finalize().into_bytes();
-    let mut key = [0u8; 32];
-    let mut chain_code = [0u8; 32];
+    let i = Zeroizing::new(mac.finalize().into_bytes());
+    let mut key = Zeroizing::new([0u8; 32]);
+    let mut chain_code = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&i[..32]);
     chain_code.copy_from_slice(&i[32..]);
-    i.zeroize();
 
     for &idx in hardened_path {
-        let mut data = [0u8; 37];
+        let mut data = Zeroizing::new([0u8; 37]);
         data[0] = 0x00;
-        data[1..33].copy_from_slice(&key);
+        data[1..33].copy_from_slice(&key[..]);
         let hardened = idx | 0x8000_0000;
         data[33..37].copy_from_slice(&hardened.to_be_bytes());
 
-        let Ok(mut child_mac) = HmacSha512::new_from_slice(&chain_code) else {
-            data.zeroize();
-            key.zeroize();
-            chain_code.zeroize();
-            return Err(SignerError::Permanent("hmac child init failed".into()));
-        };
-        child_mac.update(&data);
-        let mut child_i = child_mac.finalize().into_bytes();
+        let mut child_mac = HmacSha512::new_from_slice(&chain_code[..])
+            .map_err(|_| SignerError::Permanent("hmac child init failed".into()))?;
+        child_mac.update(&data[..]);
+        let child_i = Zeroizing::new(child_mac.finalize().into_bytes());
         key.copy_from_slice(&child_i[..32]);
         chain_code.copy_from_slice(&child_i[32..]);
-        data.zeroize();
-        child_i.zeroize();
     }
 
-    chain_code.zeroize();
-    Ok(key)
+    Ok(*key)
 }
 
 #[cfg(test)]

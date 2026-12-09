@@ -106,7 +106,9 @@ pub struct MatchedXmrOutput {
     pub target_key: [u8; 32],
 }
 
-/// Parse Monero `tx_extra` to extract all primary tx public keys R (tag 0x01, bounded to 16) and additional public keys (tag 0x04)
+/// Parse Monero `tx_extra` to extract the primary tx public key R (first tag 0x01) and additional
+/// public keys (first tag 0x04), strictly matching official Monero `wallet2` parsing rules so
+/// crafted extra payloads invisible to standard wallets can never credit an invoice.
 pub fn parse_tx_extra_pubkeys(extra: &[u8]) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
     let mut primaries: Vec<[u8; 32]> = Vec::new();
     let mut additional: Vec<[u8; 32]> = Vec::new();
@@ -117,32 +119,53 @@ pub fn parse_tx_extra_pubkeys(extra: &[u8]) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
         let tag = extra[i];
         i += 1;
         match tag {
-            // Padding
+            // TX_EXTRA_TAG_PADDING: matches official Monero `wallet2` — padding terminates tx_extra
+            // (all remaining padding bytes must be 0x00, up to 255 bytes); stop parsing immediately
+            // so tags smuggled after 0x00 padding are never accepted.
             0x00 => {
-                while i < extra.len() && extra[i] == 0x00 {
-                    i += 1;
-                }
+                break;
             }
-            // TX_EXTRA_TAG_PUBKEY (32 bytes)
+            // TX_EXTRA_TAG_PUBKEY (32 bytes): official `wallet2` only uses the FIRST 0x01 tag.
             0x01 => {
                 if i + 32 > extra.len() {
                     break;
                 }
-                if primaries.len() < 16 {
+                if primaries.is_empty() {
                     let mut pk = [0u8; 32];
                     pk.copy_from_slice(&extra[i..i + 32]);
-                    if !primaries.contains(&pk) {
-                        primaries.push(pk);
-                    }
+                    primaries.push(pk);
                 }
                 i += 32;
             }
-            // TX_EXTRA_NONCE / TX_EXTRA_MERGE_MINING_TAG / TX_EXTRA_MYSTERIOUS_MINERGATE_TAG (varint len + bytes)
-            0x02 | 0x03 | 0xde => {
+            // TX_EXTRA_NONCE (tag 0x02): official Monero `wallet2` enforces TX_EXTRA_NONCE_MAX_COUNT = 255
+            // and aborts parsing immediately if len > 255 or truncated.
+            0x02 => {
                 let Some((len, next)) = read_varint(extra, i) else {
                     break;
                 };
-                i = next.saturating_add(len as usize);
+                if len > 255 {
+                    break;
+                }
+                let Some(end) = next.checked_add(len as usize) else {
+                    break;
+                };
+                if end > extra.len() {
+                    break;
+                }
+                i = end;
+            }
+            // TX_EXTRA_MERGE_MINING_TAG / TX_EXTRA_MYSTERIOUS_MINERGATE_TAG (varint len + bytes)
+            0x03 | 0xde => {
+                let Some((len, next)) = read_varint(extra, i) else {
+                    break;
+                };
+                let Some(end) = next.checked_add(len as usize) else {
+                    break;
+                };
+                if end > extra.len() {
+                    break;
+                }
+                i = end;
             }
             // TX_EXTRA_TAG_ADDITIONAL_PUBKEYS (varint count + count * 32 bytes)
             // Matches official Monero `wallet2`: accept ONLY the first `0x04` tag and reject truncated fields.
@@ -556,5 +579,36 @@ mod tests {
         trunc.extend_from_slice(&[0x33u8; 32]);
         let (_, add2) = parse_tx_extra_pubkeys(&trunc);
         assert!(add2.is_empty(), "truncated 0x04 tag must be rejected");
+
+        // Official wallet2 parity: accept only the FIRST 0x01 primary pubkey and stop on 0x00 padding
+        let mut two_primary = Vec::new();
+        two_primary.push(0x01);
+        two_primary.extend_from_slice(&[0x11u8; 32]);
+        two_primary.push(0x01);
+        two_primary.extend_from_slice(&[0x22u8; 32]);
+        let (p1, _) = parse_tx_extra_pubkeys(&two_primary);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0], [0x11u8; 32]);
+
+        let mut after_padding = Vec::new();
+        after_padding.push(0x00);
+        after_padding.push(0x01);
+        after_padding.extend_from_slice(&[0x33u8; 32]);
+        let (p2, _) = parse_tx_extra_pubkeys(&after_padding);
+        assert!(p2.is_empty(), "0x01 smuggled after 0x00 padding must be ignored");
+
+        // Official wallet2 parity: 0x02 (TX_EXTRA_NONCE) with len > 255 MUST abort parsing immediately
+        let mut oversized_nonce = Vec::new();
+        oversized_nonce.push(0x02);
+        oversized_nonce.push(0x80);
+        oversized_nonce.push(0x02); // varint 256 (> 255)
+        oversized_nonce.extend_from_slice(&[0xAAu8; 256]);
+        oversized_nonce.push(0x01);
+        oversized_nonce.extend_from_slice(&[0x44u8; 32]);
+        let (p3, _) = parse_tx_extra_pubkeys(&oversized_nonce);
+        assert!(
+            p3.is_empty(),
+            "0x01 after oversized (>255B) 0x02 TX_EXTRA_NONCE must be ignored to match wallet2"
+        );
     }
 }

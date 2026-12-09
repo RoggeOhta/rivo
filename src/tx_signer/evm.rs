@@ -290,6 +290,39 @@ pub async fn sign_and_broadcast_evm(
     .await
 }
 
+pub async fn estimate_evm_transfer_gas_limit(
+    http: &Client,
+    rpc_urls: &[String],
+    from_address: &str,
+    to_address: &str,
+    value_wei: u128,
+    data: &[u8],
+    default_gas: u64,
+) -> Result<u64, SignerError> {
+    let mut estimate_obj = json!({
+        "from": from_address,
+        "to": to_address,
+        "value": format!("0x{value_wei:x}"),
+    });
+    if !data.is_empty() {
+        estimate_obj["data"] = json!(format!("0x{}", hex::encode(data)));
+    }
+    match evm_rpc_call(http, rpc_urls, "eth_estimateGas", json!([estimate_obj])).await {
+        Ok(v) => {
+            let est = parse_hex_u64(v.as_str().unwrap_or_default()).unwrap_or(default_gas);
+            if data.is_empty() && est <= 21_000 {
+                Ok(21_000)
+            } else {
+                let buf: u64 = rand::Rng::gen_range(&mut rand::thread_rng(), 115u64..=128u64);
+                let padded = (est.saturating_mul(buf) / 100).max(21_000);
+                Ok(padded.div_ceil(100) * 100)
+            }
+        }
+        Err(SignerError::Permanent(msg)) => Err(SignerError::Permanent(msg)),
+        Err(_) => Ok(default_gas.max(21_000)),
+    }
+}
+
 pub async fn sign_and_broadcast_evm_with_bounds(
     http: &Client,
     rpc_urls: &[String],
@@ -297,6 +330,21 @@ pub async fn sign_and_broadcast_evm_with_bounds(
     key: &SecretKeyBytes,
     dry_run: bool,
     bounds: EvmFeeBounds,
+) -> Result<SignedTxReceipt, SignerError> {
+    sign_and_broadcast_evm_with_overrides(http, rpc_urls, intent, key, dry_run, bounds, None).await
+}
+
+/// Extended EVM EIP-1559 signer allowing callers (e.g. `rivo sweep`) to supply pre-estimated
+/// `(max_priority_fee, max_fee, gas_limit)` so native sweep balance deduction and signing use
+/// identical fee/gas parameters (critical on Arbitrum L2 and Gnosis Safe cold wallets).
+pub async fn sign_and_broadcast_evm_with_overrides(
+    http: &Client,
+    rpc_urls: &[String],
+    intent: &TransferIntent,
+    key: &SecretKeyBytes,
+    dry_run: bool,
+    bounds: EvmFeeBounds,
+    precomputed: Option<(u128, u128, u64)>,
 ) -> Result<SignedTxReceipt, SignerError> {
     let expected_chain_id = intent
         .chain
@@ -358,31 +406,26 @@ pub async fn sign_and_broadcast_evm_with_bounds(
     let rpc_nonce = parse_hex_u64(nonce_v.as_str().unwrap_or_default())?;
     let nonce = apply_evm_nonce_floor(intent.chain, &from_address, rpc_nonce);
 
-    let (max_priority_fee, max_fee) = estimate_eip1559_fees_bounded(http, rpc_urls, bounds).await?;
-
-    let mut estimate_obj = json!({
-        "from": from_address,
-        "to": to_eip55_checksum(&tx_to),
-        "value": format!("0x{tx_value:x}"),
-    });
-    if !tx_data.is_empty() {
-        estimate_obj["data"] = json!(format!("0x{}", hex::encode(&tx_data)));
-    }
-    let gas_limit = if tx_data.is_empty() {
-        // Standard native ETH transfer gas limit matches all mainstream wallets (21,000)
-        21_000
-    } else {
-        match evm_rpc_call(http, rpc_urls, "eth_estimateGas", json!([estimate_obj])).await {
-            Ok(v) => {
-                let est = parse_hex_u64(v.as_str().unwrap_or_default()).unwrap_or(default_gas);
-                let buf: u64 = rand::Rng::gen_range(&mut rand::thread_rng(), 115u64..=128u64);
-                let padded = (est.saturating_mul(buf) / 100).max(21_000);
-                // Round up to clean 100-gas increments like mainstream wallets
-                padded.div_ceil(100) * 100
-            }
-            Err(SignerError::Permanent(msg)) => return Err(SignerError::Permanent(msg)),
-            Err(_) => default_gas.max(21_000),
+    let (max_priority_fee, max_fee, gas_limit) = if let Some((prio, max_f, gas_l)) = precomputed {
+        if max_f > bounds.max_fee_per_gas_wei || prio > bounds.max_priority_fee_per_gas_wei {
+            return Err(SignerError::Permanent(
+                "precomputed EVM fee exceeds hard safety bounds".into(),
+            ));
         }
+        (prio, max_f, gas_l.max(21_000))
+    } else {
+        let (prio, max_f) = estimate_eip1559_fees_bounded(http, rpc_urls, bounds).await?;
+        let gas_l = estimate_evm_transfer_gas_limit(
+            http,
+            rpc_urls,
+            &from_address,
+            &to_eip55_checksum(&tx_to),
+            tx_value,
+            &tx_data,
+            default_gas,
+        )
+        .await?;
+        (prio, max_f, gas_l)
     };
     if gas_limit > bounds.max_gas_limit {
         return Err(SignerError::Permanent(format!(
@@ -530,17 +573,6 @@ pub async fn check_evm_tx_confirmation(
         _ => None,
     };
 
-    if status != Some("0x1") {
-        return Ok(TxConfirmation {
-            confirmed: false,
-            failed_on_chain: true,
-            fee_atomic,
-            error: Some(format!(
-                "EVM transaction reverted on-chain (status={status:?})"
-            )),
-        });
-    }
-
     let Some(blk_hex) = receipt.get("blockNumber").and_then(Value::as_str) else {
         return Ok(TxConfirmation {
             confirmed: false,
@@ -557,9 +589,31 @@ pub async fn check_evm_tx_confirmation(
     } else {
         0
     };
+    let finalized = confs >= required_confirmations.max(1);
+
+    // Wait for `required_confirmations` before declaring on-chain revert final so a minority-fork
+    // revert that later succeeds after a reorg can never trigger a double payout/refund.
+    if status != Some("0x1") {
+        if finalized {
+            return Ok(TxConfirmation {
+                confirmed: false,
+                failed_on_chain: true,
+                fee_atomic,
+                error: Some(format!(
+                    "EVM transaction reverted on-chain (status={status:?}, confs={confs})"
+                )),
+            });
+        }
+        return Ok(TxConfirmation {
+            confirmed: false,
+            failed_on_chain: false,
+            fee_atomic,
+            error: None,
+        });
+    }
 
     Ok(TxConfirmation {
-        confirmed: confs >= required_confirmations.max(1),
+        confirmed: finalized,
         failed_on_chain: false,
         fee_atomic,
         error: None,
@@ -665,17 +719,22 @@ async fn evm_rpc_call(
                                 .unwrap_or("unknown rpc error");
                             last_err = format!("rpc error {code}: {msg}");
                             let lower = msg.to_ascii_lowercase();
-                            // Only classify broadcast errors as Permanent on the FIRST endpoint (`i == 0`);
-                            // on failover (`i > 0`), `rpc_urls[0]` may have already mined the tx!
-                            let can_be_permanent =
-                                method == "eth_estimateGas" || (method == "eth_sendRawTransaction" && i == 0);
-                            if can_be_permanent
-                                && (lower.contains("insufficient funds")
-                                    || lower.contains("nonce too low")
+                            // Only classify unambiguous pre-execution errors as Permanent on endpoint 0.
+                            // Never treat `nonce too low` on `eth_sendRawTransaction` as Permanent because
+                            // load-balanced RPC pools can mine our tx on backend A and return `nonce too low`
+                            // on an internal retry to backend B; keeping it non-Permanent triggers BroadcastUncertain.
+                            let is_definitive_permanent = if method == "eth_estimateGas" {
+                                lower.contains("insufficient funds")
                                     || lower.contains("intrinsic gas")
                                     || lower.contains("execution reverted")
-                                    || lower.contains("revert"))
-                            {
+                                    || lower.contains("revert")
+                            } else if method == "eth_sendRawTransaction" && i == 0 {
+                                lower.contains("intrinsic gas")
+                                    || lower.contains("insufficient funds")
+                            } else {
+                                false
+                            };
+                            if is_definitive_permanent {
                                 return Err(SignerError::Permanent(last_err));
                             }
                         } else if let Some(result) = parsed.get("result") {

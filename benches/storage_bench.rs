@@ -219,6 +219,7 @@ fn bench_storage_sqlite_wal(c: &mut Criterion) {
         allowed_kinds: vec![PayoutKind::Refund, PayoutKind::Withdrawal],
         destination_allowlist: Vec::new(),
         require_allowlist: false,
+        min_single_amount: HashMap::new(),
         max_single_amount: HashMap::from([("USDT".into(), "500".into())]),
         max_daily_amount: HashMap::from([("USDT".into(), "1000000".into())]),
         auto_approve_max_amount: HashMap::from([("USDT".into(), "25".into())]),

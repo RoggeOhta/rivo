@@ -9,18 +9,21 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     ports:
       - "127.0.0.1:8080:8080"
     environment:
       RIVO_BIND: "0.0.0.0:8080"
-      RIVO_CONFIG: "${RIVO_CONFIG:-/app/config.testnet.toml}"
+      RIVO_CONFIG: "${RIVO_CONFIG:-/app/config.toml}"
       RIVO_DB_PATH: "${RIVO_DB_PATH:-/app/data/rivo-testnet.db}"
       RIVO_HEADLESS: "${RIVO_HEADLESS:-true}"
       RUST_LOG: "${RUST_LOG:-info}"
     volumes:
       - rivo-data:/app/data
+      - ${RIVO_CONFIG_HOST:-./config.testnet.toml}:/app/config.toml:ro
       # Optional: mount your own private checkout UI build directory and set static_dir + RIVO_HEADLESS=false:
       # - ./custom-ui-dist:/app/static:ro
     healthcheck:
