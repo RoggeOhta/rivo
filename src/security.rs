@@ -1,19 +1,24 @@
-use reqwest::Url;
+use reqwest::{Client, Url};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Constant-time byte comparison to prevent timing side channels on API / Admin keys.
+const MAX_RATE_LIMIT_BUCKETS: usize = 8_192;
+const RATE_LIMIT_PRUNE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Constant-time byte comparison to prevent timing side channels on API / Admin / Signer keys.
+/// Compares fixed-length SHA-256 digests with a black-box accumulator so neither length nor prefix leaks.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    for i in 0..32 {
+        diff |= std::hint::black_box(da[i] ^ db[i]);
     }
-    diff == 0
+    let len_eq = a.len() == b.len();
+    std::hint::black_box(diff == 0) && len_eq
 }
 
 pub fn constant_time_matches_any(provided: &str, candidates: &[String]) -> bool {
@@ -43,7 +48,24 @@ pub fn parse_http_url(raw: &str) -> Result<Url, String> {
     if parsed.host_str().is_none() {
         return Err("URL must include a host".into());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL must not contain embedded credentials".into());
+    }
     Ok(parsed)
+}
+
+/// Strips query parameters and fragments from a URL before writing to logs or alert channels.
+pub fn sanitize_url_for_log(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut u) => {
+            u.set_query(None);
+            u.set_fragment(None);
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.to_string()
+        }
+        Err(_) => "<invalid-url>".into(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -52,14 +74,62 @@ pub struct WebhookSsrfPolicy {
     pub allowed_hosts: Vec<String>,
 }
 
-/// Validates a webhook URL against host allowlists and SSRF IP restrictions (including DNS resolution).
-pub async fn validate_webhook_url(raw: &str, policy: &WebhookSsrfPolicy) -> Result<(), String> {
+#[derive(Debug, Clone)]
+pub struct ResolvedWebhookTarget {
+    pub host: String,
+    pub addrs: Vec<SocketAddr>,
+    pub pin_dns: bool,
+}
+
+/// Fail-closed DNS resolver that ONLY returns the pre-validated `SocketAddr`s for the exact
+/// pinned hostname and rejects any unexpected lookup (preventing trailing-dot FQDN or redirect
+/// fallback to system DNS).
+struct PinnedDnsResolver {
+    host: String,
+    addrs: Vec<SocketAddr>,
+}
+
+impl reqwest::dns::Resolve for PinnedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let req_host = name.as_str().to_string();
+        let matched = !self.addrs.is_empty() && req_host.eq_ignore_ascii_case(&self.host);
+        let addrs = if matched {
+            Some(self.addrs.clone())
+        } else {
+            None
+        };
+        Box::pin(async move {
+            match addrs {
+                Some(list) => {
+                    let iter: reqwest::dns::Addrs = Box::new(list.into_iter());
+                    Ok(iter)
+                }
+                None => Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("fail-closed SSRF DNS resolver blocked lookup for '{req_host}'"),
+                )) as Box<dyn std::error::Error + Send + Sync>),
+            }
+        })
+    }
+}
+
+/// Validates a webhook URL against host allowlists and SSRF IP restrictions, returning the
+/// DNS-resolved `SocketAddr`s so callers can pin them on a fail-closed outbound HTTP client
+/// (eliminating DNS-rebinding TOCTOU and trailing-dot FQDN pinning bypasses).
+pub async fn resolve_and_validate_webhook_url(
+    raw: &str,
+    policy: &WebhookSsrfPolicy,
+) -> Result<ResolvedWebhookTarget, String> {
     let parsed = parse_http_url(raw)?;
-    let host = parsed
+    let raw_host = parsed
         .host_str()
-        .ok_or_else(|| "webhook URL must contain a host".to_string())?
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+        .ok_or_else(|| "webhook URL must contain a host".to_string())?;
+    if raw_host.ends_with('.') {
+        return Err(format!(
+            "webhook host '{raw_host}' must not contain trailing dots"
+        ));
+    }
+    let host = raw_host.to_ascii_lowercase();
 
     if !policy.allowed_hosts.is_empty() && !host_matches_allowlist(&host, &policy.allowed_hosts) {
         return Err(format!(
@@ -68,7 +138,11 @@ pub async fn validate_webhook_url(raw: &str, policy: &WebhookSsrfPolicy) -> Resu
     }
 
     if policy.allow_private_webhooks {
-        return Ok(());
+        return Ok(ResolvedWebhookTarget {
+            host,
+            addrs: Vec::new(),
+            pin_dns: false,
+        });
     }
 
     if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
@@ -78,6 +152,7 @@ pub async fn validate_webhook_url(raw: &str, policy: &WebhookSsrfPolicy) -> Resu
     }
 
     // Direct IP literal check first (handles IPv4 & bracketed IPv6)
+    let port = parsed.port_or_known_default().unwrap_or(443);
     let stripped_host = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = stripped_host.parse::<IpAddr>() {
         if is_restricted_ip(ip) {
@@ -85,30 +160,67 @@ pub async fn validate_webhook_url(raw: &str, policy: &WebhookSsrfPolicy) -> Resu
                 "webhook target IP {ip} is blocked by SSRF policy (private/loopback/link-local)"
             ));
         }
-        return Ok(());
+        return Ok(ResolvedWebhookTarget {
+            host,
+            addrs: vec![SocketAddr::new(ip, port)],
+            pin_dns: true,
+        });
     }
 
-    // Resolve DNS and ensure EVERY returned IP is globally routable (guards against DNS rebinding to private IPs)
-    let port = parsed.port_or_known_default().unwrap_or(443);
+    // Resolve DNS once and ensure EVERY returned IP is globally routable
     let addrs = tokio::net::lookup_host((host.as_str(), port))
         .await
         .map_err(|e| format!("failed to resolve webhook host '{host}': {e}"))?;
 
-    let mut count = 0usize;
+    let mut validated = Vec::new();
     for sock in addrs {
-        count += 1;
         if is_restricted_ip(sock.ip()) {
             return Err(format!(
                 "webhook host '{host}' resolved to restricted IP {} (blocked by SSRF policy)",
                 sock.ip()
             ));
         }
+        validated.push(sock);
     }
-    if count == 0 {
+    if validated.is_empty() {
         return Err(format!("webhook host '{host}' did not resolve to any IP"));
     }
 
-    Ok(())
+    Ok(ResolvedWebhookTarget {
+        host,
+        addrs: validated,
+        pin_dns: true,
+    })
+}
+
+/// Builds a no-redirect, no-proxy HTTP client pinned via a fail-closed DNS resolver to the
+/// already-validated `SocketAddr`s so `reqwest` can never re-resolve DNS or route through an
+/// ambient proxy to a restricted IP.
+pub fn build_pinned_webhook_client(
+    target: &ResolvedWebhookTarget,
+    fallback: &Client,
+    user_agent: &str,
+) -> Result<Client, String> {
+    if !target.pin_dns {
+        return Ok(fallback.clone());
+    }
+    let resolver = Arc::new(PinnedDnsResolver {
+        host: target.host.clone(),
+        addrs: target.addrs.clone(),
+    });
+    Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .user_agent(user_agent)
+        .dns_resolver(resolver)
+        .build()
+        .map_err(|e| format!("failed to build pinned webhook client: {e}"))
+}
+
+/// Validates a webhook URL against host allowlists and SSRF IP restrictions (including DNS resolution).
+pub async fn validate_webhook_url(raw: &str, policy: &WebhookSsrfPolicy) -> Result<(), String> {
+    resolve_and_validate_webhook_url(raw, policy).await.map(|_| ())
 }
 
 pub fn host_matches_allowlist(host: &str, allowlist: &[String]) -> bool {
@@ -136,6 +248,74 @@ pub fn is_restricted_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Normalizes an IP address (unwrapping IPv4-mapped IPv6 like `::ffff:127.0.0.1` -> `127.0.0.1`).
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Validates an IP literal or CIDR subnet string (e.g. `127.0.0.1`, `::1`, `10.0.0.0/8`, `fd00::/8`).
+pub fn is_valid_ip_or_cidr(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let Ok(ip) = ip_part.trim().parse::<IpAddr>() else {
+            return false;
+        };
+        let Ok(prefix) = prefix_part.trim().parse::<u8>() else {
+            return false;
+        };
+        match canonical_ip(ip) {
+            IpAddr::V4(_) => prefix <= 32,
+            IpAddr::V6(_) => prefix <= 128,
+        }
+    } else {
+        trimmed.parse::<IpAddr>().is_ok()
+    }
+}
+
+/// Returns true if `ip` matches a trusted proxy entry (exact canonical IP or CIDR prefix).
+/// Never treats `"*"` as matching so misconfigured wildcards cannot enable header spoofing.
+pub fn ip_matches_trusted_proxy(ip: IpAddr, entry: &str) -> bool {
+    let target = canonical_ip(ip);
+    let trimmed = entry.trim();
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let Ok(net_ip) = ip_part.trim().parse::<IpAddr>() else {
+            return false;
+        };
+        let Ok(prefix) = prefix_part.trim().parse::<u8>() else {
+            return false;
+        };
+        match (target, canonical_ip(net_ip)) {
+            (IpAddr::V4(t), IpAddr::V4(n)) if prefix <= 32 => {
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                (u32::from(t) & mask) == (u32::from(n) & mask)
+            }
+            (IpAddr::V6(t), IpAddr::V6(n)) if prefix <= 128 => {
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                (u128::from(t) & mask) == (u128::from(n) & mask)
+            }
+            _ => false,
+        }
+    } else if let Ok(net_ip) = trimmed.parse::<IpAddr>() {
+        target == canonical_ip(net_ip)
+    } else {
+        false
+    }
+}
+
 fn is_restricted_ipv4(ip: Ipv4Addr) -> bool {
     let oct = ip.octets();
     ip.is_private()
@@ -147,6 +327,8 @@ fn is_restricted_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_multicast()
         // Carrier-Grade NAT 100.64.0.0/10
         || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+        // IETF Protocol Assignments 192.0.0.0/24
+        || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
         // Reserved / benchmarking 198.18.0.0/15
         || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
         // Current network 0.0.0.0/8
@@ -156,27 +338,49 @@ fn is_restricted_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_restricted_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
+    // Covers both IPv4-mapped (::ffff:0:0/96) and deprecated IPv4-compatible (::/96, e.g. ::127.0.0.1)
+    if let Some(v4) = ip.to_ipv4() {
         return is_restricted_ipv4(v4);
     }
     let segs = ip.segments();
+    // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48) can embed arbitrary IPv4 targets
+    let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2] == 0 || segs[2] == 1);
+    // IPv4-translated addresses ::ffff:0:0:0/96
+    let is_v4_translated =
+        segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0xffff && segs[5] == 0;
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
+        || is_nat64
+        || is_v4_translated
         // Unique Local Address fc00::/7
         || (segs[0] & 0xfe00) == 0xfc00
         // Link-local fe80::/10
         || (segs[0] & 0xffc0) == 0xfe80
+        // Deprecated Site-Local fec0::/10
+        || (segs[0] & 0xffc0) == 0xfec0
+        // 6to4 2002::/16 (embeds arbitrary IPv4 addresses)
+        || segs[0] == 0x2002
+        // Teredo / IETF protocol assignments 2001::/23 (includes 2001::/32 & 2001:2::/48 benchmarking)
+        || (segs[0] == 0x2001 && segs[1] < 0x0200)
+        // Discard-only 100::/64
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
         // Documentation 2001:db8::/32
         || (segs[0] == 0x2001 && segs[1] == 0x0db8)
 }
 
+struct RateLimiterState {
+    buckets: HashMap<String, VecDeque<Instant>>,
+    last_prune: Instant,
+}
+
 /// Lightweight in-memory sliding-window rate limiter keyed by bucket (e.g. client IP or API key).
+/// Strictly bounded in memory (`MAX_RATE_LIMIT_BUCKETS`) and amortized O(1) prune cost.
 #[derive(Clone)]
 pub struct RateLimiter {
     max_per_window: u32,
     window: Duration,
-    buckets: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    state: Arc<Mutex<RateLimiterState>>,
 }
 
 impl RateLimiter {
@@ -184,7 +388,10 @@ impl RateLimiter {
         Self {
             max_per_window: max_per_minute,
             window: Duration::from_secs(60),
-            buckets: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(Mutex::new(RateLimiterState {
+                buckets: HashMap::new(),
+                last_prune: Instant::now(),
+            })),
         }
     }
 
@@ -194,13 +401,17 @@ impl RateLimiter {
             return Ok(());
         }
         let now = Instant::now();
-        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Opportunistic cleanup when map grows large
-        if map.len() > 2048 {
-            map.retain(|_, q| {
+        // Throttled sweep prevents O(N^2) CPU starvation when >2048 distinct keys are active
+        if st.buckets.len() > 2048
+            && now.duration_since(st.last_prune) >= RATE_LIMIT_PRUNE_INTERVAL
+        {
+            st.last_prune = now;
+            let window = self.window;
+            st.buckets.retain(|_, q| {
                 while let Some(&front) = q.front() {
-                    if now.duration_since(front) >= self.window {
+                    if now.duration_since(front) >= window {
                         q.pop_front();
                     } else {
                         break;
@@ -210,7 +421,19 @@ impl RateLimiter {
             });
         }
 
-        let queue = map.entry(key.to_string()).or_default();
+        // Hard memory ceiling: if a new key arrives while at capacity, evict the oldest idle bucket
+        if !st.buckets.contains_key(key)
+            && st.buckets.len() >= MAX_RATE_LIMIT_BUCKETS
+            && let Some(evict_key) = st
+                .buckets
+                .iter()
+                .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                .map(|(k, _)| k.clone())
+        {
+            st.buckets.remove(&evict_key);
+        }
+
+        let queue = st.buckets.entry(key.to_string()).or_default();
         while let Some(&front) = queue.front() {
             if now.duration_since(front) >= self.window {
                 queue.pop_front();
@@ -242,8 +465,8 @@ impl RateLimiter {
             return None;
         }
         let now = Instant::now();
-        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        let queue = map.get_mut(key)?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = st.buckets.get_mut(key)?;
         while let Some(&front) = queue.front() {
             if now.duration_since(front) >= self.window {
                 queue.pop_front();
@@ -273,6 +496,7 @@ impl RateLimiter {
 pub struct SseTracker {
     max_global: usize,
     max_per_invoice: usize,
+    max_per_ip: usize,
     state: Arc<Mutex<SseCounts>>,
 }
 
@@ -280,10 +504,12 @@ pub struct SseTracker {
 struct SseCounts {
     global: usize,
     per_invoice: HashMap<String, usize>,
+    per_ip: HashMap<String, usize>,
 }
 
 pub struct SseGuard {
     invoice_id: String,
+    client_ip: Option<String>,
     state: Arc<Mutex<SseCounts>>,
 }
 
@@ -297,19 +523,41 @@ impl Drop for SseGuard {
                 s.per_invoice.remove(&self.invoice_id);
             }
         }
+        if let Some(ref ip) = self.client_ip
+            && let Some(count) = s.per_ip.get_mut(ip)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                s.per_ip.remove(ip);
+            }
+        }
     }
 }
 
 impl SseTracker {
     pub fn new(max_global: usize, max_per_invoice: usize) -> Self {
+        let max_per_ip = if max_per_invoice == 0 {
+            0
+        } else {
+            max_per_invoice.max(16)
+        };
         Self {
             max_global,
             max_per_invoice,
+            max_per_ip,
             state: Arc::new(Mutex::new(SseCounts::default())),
         }
     }
 
     pub fn try_acquire(&self, invoice_id: &str) -> Result<SseGuard, &'static str> {
+        self.try_acquire_for_ip(invoice_id, None)
+    }
+
+    pub fn try_acquire_for_ip(
+        &self,
+        invoice_id: &str,
+        client_ip: Option<&str>,
+    ) -> Result<SseGuard, &'static str> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.max_global > 0 && s.global >= self.max_global {
             return Err("too many active SSE connections globally");
@@ -318,10 +566,22 @@ impl SseTracker {
         if self.max_per_invoice > 0 && per >= self.max_per_invoice {
             return Err("too many active SSE connections for this invoice");
         }
+        if let Some(ip) = client_ip
+            && self.max_per_ip > 0
+        {
+            let per_ip = s.per_ip.get(ip).copied().unwrap_or(0);
+            if per_ip >= self.max_per_ip {
+                return Err("too many active SSE connections from this IP");
+            }
+        }
         s.global += 1;
         *s.per_invoice.entry(invoice_id.to_string()).or_insert(0) += 1;
+        if let Some(ip) = client_ip {
+            *s.per_ip.entry(ip.to_string()).or_insert(0) += 1;
+        }
         Ok(SseGuard {
             invoice_id: invoice_id.to_string(),
+            client_ip: client_ip.map(ToOwned::to_owned),
             state: self.state.clone(),
         })
     }
@@ -372,6 +632,15 @@ mod tests {
         assert!(is_restricted_ip("fe80::1".parse().unwrap()));
         assert!(is_restricted_ip("fc00::1".parse().unwrap()));
         assert!(is_restricted_ip("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(is_restricted_ip("::127.0.0.1".parse().unwrap()));
+        assert!(is_restricted_ip("::169.254.169.254".parse().unwrap()));
+        assert!(is_restricted_ip("64:ff9b::169.254.169.254".parse().unwrap()));
+        assert!(is_restricted_ip("64:ff9b:1::10.0.0.1".parse().unwrap()));
+        assert!(is_restricted_ip("fec0::1".parse().unwrap()));
+        assert!(is_restricted_ip("2002:7f00:0001::1".parse().unwrap()));
+        assert!(is_restricted_ip("192.0.0.1".parse().unwrap()));
+        assert!(parse_http_url("https://user:pass@example.com/hook").is_err());
+        assert!(parse_http_url("https://trusted.com@evil.com/hook").is_err());
 
         assert!(!is_restricted_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_restricted_ip("8.8.8.8".parse().unwrap()));
@@ -435,6 +704,29 @@ mod tests {
                 .await
                 .is_ok()
         );
+        // Trailing-dot FQDN must be rejected to prevent DNS-pinning lookup mismatch
+        assert!(
+            resolve_and_validate_webhook_url("https://example.com./hook", &strict)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn trusted_proxy_matching_normalizes_ipv4_mapped_ipv6_supports_cidr_and_rejects_wildcard() {
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(ip_matches_trusted_proxy(mapped, "127.0.0.1"));
+        assert!(ip_matches_trusted_proxy(mapped, "127.0.0.0/8"));
+        assert!(!ip_matches_trusted_proxy(mapped, "*"));
+
+        let docker_ip: IpAddr = "172.18.0.5".parse().unwrap();
+        assert!(ip_matches_trusted_proxy(docker_ip, "172.16.0.0/12"));
+        assert!(!ip_matches_trusted_proxy(docker_ip, "10.0.0.0/8"));
+
+        assert!(is_valid_ip_or_cidr("172.16.0.0/12"));
+        assert!(is_valid_ip_or_cidr("::1/128"));
+        assert!(!is_valid_ip_or_cidr("127.0.0.1/33"));
+        assert!(!is_valid_ip_or_cidr("*"));
     }
 
     #[test]

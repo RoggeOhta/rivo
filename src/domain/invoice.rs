@@ -169,6 +169,8 @@ pub struct Invoice {
     pub resolved_at: Option<i64>,
     pub resolved_note: Option<String>,
     pub refund_tx_hash: Option<String>,
+    #[serde(default)]
+    pub cancelled_at: Option<i64>,
     pub expires_at: i64,
     pub watch_until: i64,
     pub created_at: i64,
@@ -232,6 +234,7 @@ pub fn evaluate_invoice_state(
     let mut max_conf: u64 = 0;
     let mut min_active_conf: Option<u64> = None;
     let mut has_in_block_payment = false;
+    let mut active_payments: Vec<(i64, u128)> = Vec::new();
 
     for p in payments {
         if p.status == PaymentStatus::Reorged {
@@ -249,6 +252,7 @@ pub fn evaluate_invoice_state(
             Some(cur) => cur.min(p.confirmations),
             None => p.confirmations,
         });
+        active_payments.push((p.observed_at, p.amount_atomic.0));
     }
 
     let current_confirmations = if confirmed.0 > 0 {
@@ -274,14 +278,36 @@ pub fn evaluate_invoice_state(
     let min_required = invoice
         .expected_atomic
         .min_accepted_with_tolerance(effective_tolerance_bps);
-    let is_expired = now_ts > invoice.expires_at;
 
-    let new_status = if confirmed >= min_required {
-        if matches!(
-            invoice.status,
-            InvoiceStatus::Expired | InvoiceStatus::Cancelled
-        ) || (invoice.status == InvoiceStatus::Underpaid && is_expired)
-        {
+    // Compute `funding_completed_at`: the timestamp of the payment where cumulative received_atomic
+    // FIRST reached `min_required`. Using `min(observed_at)` would allow a 1-atomic-unit dust
+    // transfer before `expires_at` to pin an expired fiat lock as "timely" and finish funding late.
+    active_payments.sort_by_key(|(ts, _)| *ts);
+    let mut funding_completed_at: Option<i64> = None;
+    let mut running_sum: u128 = 0;
+    for (ts, amt) in &active_payments {
+        running_sum = running_sum.saturating_add(*amt);
+        if running_sum >= min_required.0 {
+            funding_completed_at = Some(*ts);
+            break;
+        }
+    }
+    if funding_completed_at.is_none() {
+        funding_completed_at = active_payments.last().map(|(ts, _)| *ts);
+    }
+
+    let is_expired = now_ts > invoice.expires_at;
+    let was_cancelled =
+        invoice.status == InvoiceStatus::Cancelled || invoice.cancelled_at.is_some();
+    // Full funding completed strictly after expiry (or while already Expired/Underpaid/Pending) can never settle as normal `Paid`
+    let arrived_after_expiry = is_expired
+        && (invoice.status == InvoiceStatus::Expired
+            || invoice.status == InvoiceStatus::Underpaid
+            || invoice.status == InvoiceStatus::Pending
+            || funding_completed_at.is_some_and(|t| t > invoice.expires_at));
+
+    let new_status = if confirmed.0 > 0 && confirmed >= min_required {
+        if was_cancelled || arrived_after_expiry {
             InvoiceStatus::LatePaid
         } else {
             InvoiceStatus::Paid
@@ -289,17 +315,40 @@ pub fn evaluate_invoice_state(
     } else if received.0 > 0 {
         // If all received funds are confirmed yet still below minimum (e.g. CEX withdrawal fee deduction), flag Underpaid immediately so the customer can top up without waiting for expiry
         let all_received_confirmed = confirmed == received && confirmed < min_required;
-        if invoice.status == InvoiceStatus::Cancelled
-            || (is_expired && received < min_required)
-            || all_received_confirmed
-        {
+        if was_cancelled {
+            if received < min_required {
+                // Surface partial funds arriving on a cancelled invoice as Underpaid (while `cancelled_at` ensures it can NEVER become Paid)
+                InvoiceStatus::Underpaid
+            } else {
+                // Keep Cancelled until full deposit confirms -> LatePaid
+                InvoiceStatus::Cancelled
+            }
+        } else if invoice.status == InvoiceStatus::Expired {
+            if all_received_confirmed {
+                InvoiceStatus::Underpaid
+            } else {
+                // Never resurrect an Expired invoice into Detected/Confirming; wait for confirmation -> LatePaid
+                InvoiceStatus::Expired
+            }
+        } else if (is_expired && received < min_required) || all_received_confirmed {
             InvoiceStatus::Underpaid
+        } else if is_expired {
+            // Unconfirmed full payment whose funding completed after expiry stays Expired until confirmed -> LatePaid
+            if invoice.status == InvoiceStatus::Pending
+                || funding_completed_at.is_some_and(|t| t > invoice.expires_at)
+            {
+                InvoiceStatus::Expired
+            } else if has_in_block_payment {
+                InvoiceStatus::Confirming
+            } else {
+                InvoiceStatus::Detected
+            }
         } else if has_in_block_payment {
             InvoiceStatus::Confirming
         } else {
             InvoiceStatus::Detected
         }
-    } else if invoice.status == InvoiceStatus::Cancelled {
+    } else if was_cancelled {
         InvoiceStatus::Cancelled
     } else if is_expired {
         InvoiceStatus::Expired
@@ -309,7 +358,11 @@ pub fn evaluate_invoice_state(
 
     let event = if new_status != invoice.status {
         match (invoice.status, new_status) {
-            (InvoiceStatus::Detected | InvoiceStatus::Confirming, InvoiceStatus::Pending) => {
+            (
+                InvoiceStatus::Detected | InvoiceStatus::Confirming | InvoiceStatus::Underpaid,
+                InvoiceStatus::Pending,
+            )
+            | (InvoiceStatus::Underpaid, InvoiceStatus::Cancelled) => {
                 Some(WebhookEventType::InvoiceReorged)
             }
             (_, InvoiceStatus::Detected) => Some(WebhookEventType::InvoiceDetected),
@@ -370,6 +423,11 @@ mod tests {
             resolved_at: None,
             resolved_note: None,
             refund_tx_hash: None,
+            cancelled_at: if status == InvoiceStatus::Cancelled {
+                Some(300)
+            } else {
+                None
+            },
             expires_at: 1_000,
             watch_until: 87_400,
             created_at: 100,
@@ -540,5 +598,91 @@ mod tests {
         );
         assert_eq!(late.new_status, InvoiceStatus::LatePaid);
         assert_eq!(late.event, Some(WebhookEventType::InvoiceLatePaid));
+    }
+
+    #[test]
+    fn expired_invoice_cannot_resurrect_to_paid_via_unconfirmed_poll() {
+        let mut inv = sample_invoice(100_000_000, InvoiceStatus::Expired);
+        // Poll 1: full deposit arrives unconfirmed after expiry -> must NOT become Confirming/Detected
+        let mut p_unconf = sample_payment(100_000_000, 1, PaymentStatus::Confirming);
+        p_unconf.observed_at = 2_000;
+        let eval1 = evaluate_invoice_state(&inv, &[p_unconf], 2_000, 50);
+        assert_eq!(eval1.new_status, InvoiceStatus::Expired);
+        inv.status = eval1.new_status;
+
+        // Poll 2: deposit confirms -> must become LatePaid, NEVER Paid
+        let mut p_conf = sample_payment(100_000_000, 6, PaymentStatus::Confirmed);
+        p_conf.observed_at = 2_000;
+        let eval2 = evaluate_invoice_state(&inv, &[p_conf], 2_100, 50);
+        assert_eq!(eval2.new_status, InvoiceStatus::LatePaid);
+        assert_eq!(eval2.event, Some(WebhookEventType::InvoiceLatePaid));
+    }
+
+    #[test]
+    fn cancelled_invoice_cannot_resurrect_to_paid_via_underpaid_step() {
+        let mut inv = sample_invoice(100_000_000, InvoiceStatus::Cancelled);
+        // Step 1: partial payment before expiry transitions Cancelled -> Underpaid
+        let eval1 = evaluate_invoice_state(
+            &inv,
+            &[sample_payment(40_000_000, 1, PaymentStatus::Confirming)],
+            500,
+            50,
+        );
+        assert_eq!(eval1.new_status, InvoiceStatus::Underpaid);
+        inv.status = eval1.new_status;
+
+        // Step 2: remainder confirmed BEFORE expiry -> still LatePaid because cancelled_at is set
+        let mut p2 = sample_payment(60_000_000, 6, PaymentStatus::Confirmed);
+        p2.tx_hash = "0xtx2".into();
+        let eval2 = evaluate_invoice_state(
+            &inv,
+            &[sample_payment(40_000_000, 6, PaymentStatus::Confirmed), p2],
+            600,
+            50,
+        );
+        assert_eq!(eval2.new_status, InvoiceStatus::LatePaid);
+    }
+
+    #[test]
+    fn zero_confirmed_never_settles_paid_even_with_extreme_tolerance() {
+        let inv = sample_invoice(100_000_000, InvoiceStatus::Pending);
+        let eval = evaluate_invoice_state(&inv, &[], 500, 10_000);
+        assert_eq!(eval.new_status, InvoiceStatus::Pending);
+        assert_eq!(eval.event, None);
+    }
+
+    #[test]
+    fn dust_prepayment_before_expiry_cannot_bypass_expiry_for_late_completion() {
+        let mut inv = sample_invoice(100_000_000, InvoiceStatus::Pending);
+        // Step 1: attacker sends 1 atomic unit of dust 1 second before expires_at (1000)
+        let mut dust = sample_payment(1, 0, PaymentStatus::Detected);
+        dust.observed_at = 999;
+        let eval1 = evaluate_invoice_state(&inv, &[dust.clone()], 999, 50);
+        assert_eq!(eval1.new_status, InvoiceStatus::Detected);
+        inv.status = eval1.new_status;
+
+        // Step 2: after expiry (t=1010), attacker sends the remaining 99_999_999 and both confirm
+        dust.status = PaymentStatus::Confirmed;
+        dust.confirmations = 6;
+        let mut rest = sample_payment(99_999_999, 6, PaymentStatus::Confirmed);
+        rest.tx_hash = "0xtx_late".into();
+        rest.observed_at = 1008;
+        let eval2 = evaluate_invoice_state(&inv, &[dust, rest], 1010, 50);
+        assert_eq!(
+            eval2.new_status,
+            InvoiceStatus::LatePaid,
+            "funding completed after expires_at must settle as LatePaid, never Paid"
+        );
+        assert_eq!(eval2.event, Some(WebhookEventType::InvoiceLatePaid));
+    }
+
+    #[test]
+    fn underpaid_reorg_back_to_pending_emits_invoice_reorged_webhook() {
+        let inv = sample_invoice(100_000_000, InvoiceStatus::Underpaid);
+        let mut p = sample_payment(40_000_000, 0, PaymentStatus::Reorged);
+        p.observed_at = 500;
+        let eval = evaluate_invoice_state(&inv, &[p], 600, 50);
+        assert_eq!(eval.new_status, InvoiceStatus::Pending);
+        assert_eq!(eval.event, Some(WebhookEventType::InvoiceReorged));
     }
 }

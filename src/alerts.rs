@@ -1,27 +1,60 @@
 use crate::config::AlertsConfig;
 use crate::domain::{Chain, Invoice, Network, WebhookEventType};
+use crate::security::{
+    WebhookSsrfPolicy, build_pinned_webhook_client, resolve_and_validate_webhook_url,
+};
 use chrono::Utc;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tracing::warn;
+
+const MAX_INFLIGHT_ALERTS: usize = 16;
 
 #[derive(Clone)]
 pub struct AlertService {
     http: Client,
     cfg: AlertsConfig,
     network: Network,
+    ssrf_policy: WebhookSsrfPolicy,
+    user_agent: String,
     cooldowns: Arc<Mutex<HashMap<String, i64>>>,
+    inflight: Arc<Semaphore>,
 }
 
 impl AlertService {
     pub fn new(http: Client, cfg: AlertsConfig, network: Network) -> Self {
+        let ssrf_policy = WebhookSsrfPolicy {
+            allow_private_webhooks: network == Network::Testnet,
+            allowed_hosts: Vec::new(),
+        };
+        Self::new_with_policy(http, cfg, network, ssrf_policy, "Mozilla/5.0 (compatible)".into())
+    }
+
+    pub fn new_with_policy(
+        http: Client,
+        cfg: AlertsConfig,
+        network: Network,
+        ssrf_policy: WebhookSsrfPolicy,
+        user_agent: String,
+    ) -> Self {
+        // Ensure alert webhook requests never follow HTTP redirects
+        let no_redirect_http = Client::builder()
+            .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(&user_agent)
+            .build()
+            .unwrap_or(http);
         Self {
-            http,
+            http: no_redirect_http,
             cfg,
             network,
+            ssrf_policy,
+            user_agent,
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_ALERTS)),
         }
     }
 
@@ -183,10 +216,17 @@ impl AlertService {
     }
 
     fn dispatch_async(&self, kind: String, text: String, json_payload: serde_json::Value) {
+        let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
+            warn!(alert = %kind, "dropping alert because in-flight alert concurrency limit was reached");
+            return;
+        };
         let http = self.http.clone();
         let cfg = self.cfg.clone();
+        let ssrf_policy = self.ssrf_policy.clone();
+        let user_agent = self.user_agent.clone();
 
         tokio::spawn(async move {
+            let _permit = permit;
             if !cfg.telegram_bot_token.trim().is_empty() && !cfg.telegram_chat_id.trim().is_empty()
             {
                 let url = format!(
@@ -206,20 +246,37 @@ impl AlertService {
                     .await
                     .and_then(|r| r.error_for_status())
                 {
-                    warn!(alert = %kind, error = %e, "failed to send Telegram alert");
+                    // Strip URL so `telegram_bot_token` is never leaked into logs
+                    warn!(alert = %kind, error = %e.without_url(), "failed to send Telegram alert");
                 }
             }
 
-            if !cfg.webhook_url.trim().is_empty()
-                && let Err(e) = http
-                    .post(cfg.webhook_url.trim())
-                    .timeout(Duration::from_secs(8))
-                    .json(&json_payload)
-                    .send()
-                    .await
-                    .and_then(|r| r.error_for_status())
-            {
-                warn!(alert = %kind, error = %e, "failed to send generic alert webhook");
+            let alert_url = cfg.webhook_url.trim();
+            if !alert_url.is_empty() {
+                match resolve_and_validate_webhook_url(alert_url, &ssrf_policy).await {
+                    Ok(target) => {
+                        match build_pinned_webhook_client(&target, &http, &user_agent) {
+                            Ok(pinned) => {
+                                if let Err(e) = pinned
+                                    .post(alert_url)
+                                    .timeout(Duration::from_secs(8))
+                                    .json(&json_payload)
+                                    .send()
+                                    .await
+                                    .and_then(|r| r.error_for_status())
+                                {
+                                    warn!(alert = %kind, error = %e.without_url(), "failed to send generic alert webhook");
+                                }
+                            }
+                            Err(err) => {
+                                warn!(alert = %kind, error = %err, "failed to build pinned alert webhook client");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(alert = %kind, error = %err, "blocked alert webhook by SSRF policy");
+                    }
+                }
             }
         });
     }

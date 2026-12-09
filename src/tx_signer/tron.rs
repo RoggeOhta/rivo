@@ -234,30 +234,84 @@ pub fn verify_tron_raw_data_protobuf(
         .map_err(|e| SignerError::Permanent(format!("invalid TRON raw_data_hex: {e}")))?;
 
     let mut contracts: Vec<&[u8]> = Vec::new();
-    let mut fee_limit: u64 = 0;
+    let mut fee_limit: Option<u64> = None;
+    let mut seen_ref_block_bytes = false;
+    let mut seen_ref_block_num = false;
+    let mut seen_ref_block_hash = false;
+    let mut seen_expiration: Option<u64> = None;
+    let mut seen_timestamp = false;
     for (field_num, wire) in parse_protobuf_fields(&raw_bytes)? {
         match (field_num, wire) {
+            // Explicit strict allowlist of safe `protocol.Transaction.raw` fields:
+            // rejects auths(9), data(10), scripts(12), unknown fields, and duplicate scalar fields.
+            (1, PbValue::Bytes(_)) => {
+                if seen_ref_block_bytes {
+                    return Err(SignerError::Permanent(
+                        "TRON raw_data_hex duplicate ref_block_bytes (field 1)".into(),
+                    ));
+                }
+                seen_ref_block_bytes = true;
+            }
+            (3, PbValue::Varint(_)) => {
+                if seen_ref_block_num {
+                    return Err(SignerError::Permanent(
+                        "TRON raw_data_hex duplicate ref_block_num (field 3)".into(),
+                    ));
+                }
+                seen_ref_block_num = true;
+            }
+            (4, PbValue::Bytes(_)) => {
+                if seen_ref_block_hash {
+                    return Err(SignerError::Permanent(
+                        "TRON raw_data_hex duplicate ref_block_hash (field 4)".into(),
+                    ));
+                }
+                seen_ref_block_hash = true;
+            }
+            (8, PbValue::Varint(exp)) => {
+                if seen_expiration.replace(exp).is_some() {
+                    return Err(SignerError::Permanent(
+                        "TRON raw_data_hex duplicate expiration (field 8)".into(),
+                    ));
+                }
+            }
             (11, PbValue::Bytes(b)) => contracts.push(b),
-            (11, _) => {
-                return Err(SignerError::Permanent(
-                    "TRON raw_data_hex field 11 is not length-delimited".into(),
-                ));
+            (14, PbValue::Varint(_)) => {
+                if seen_timestamp {
+                    return Err(SignerError::Permanent(
+                        "TRON raw_data_hex duplicate timestamp (field 14)".into(),
+                    ));
+                }
+                seen_timestamp = true;
             }
             (18, PbValue::Varint(v)) => {
-                fee_limit = v;
+                if fee_limit.replace(v).is_some() {
+                    return Err(SignerError::Permanent(
+                        "TRON raw_data_hex duplicate fee_limit (field 18)".into(),
+                    ));
+                }
             }
-            (18, _) => {
-                return Err(SignerError::Permanent(
-                    "TRON raw_data_hex field 18 (fee_limit) is not a varint".into(),
-                ));
+            _ => {
+                return Err(SignerError::Permanent(format!(
+                    "TRON raw_data_hex contains unexpected or forbidden field {field_num} (refusing to sign)"
+                )));
             }
-            _ => {}
         }
     }
+    let fee_limit = fee_limit.unwrap_or(0);
     if fee_limit > MAX_TRON_FEE_LIMIT_SUN {
         return Err(SignerError::Permanent(format!(
             "TRON raw_data_hex fee_limit={fee_limit} sun exceeds hard cap {MAX_TRON_FEE_LIMIT_SUN} sun (refusing to sign)"
         )));
+    }
+    if let Some(exp_ms) = seen_expiration {
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        // Reject already-expired txs or absurdly distant expirations (> 24h in future)
+        if exp_ms <= now_ms || exp_ms > now_ms.saturating_add(86_400_000) {
+            return Err(SignerError::Permanent(format!(
+                "TRON raw_data_hex expiration={exp_ms} ms is outside safe bounds (now={now_ms} ms)"
+            )));
+        }
     }
     if contracts.len() != 1 {
         return Err(SignerError::Permanent(format!(
@@ -268,6 +322,7 @@ pub fn verify_tron_raw_data_protobuf(
 
     let mut contract_type: Option<u64> = None;
     let mut param_any_bytes: Option<&[u8]> = None;
+    let mut seen_perm_id = false;
     for (field_num, wire) in parse_protobuf_fields(contracts[0])? {
         match (field_num, wire) {
             (1, PbValue::Varint(v)) => {
@@ -284,13 +339,24 @@ pub fn verify_tron_raw_data_protobuf(
                     ));
                 }
             }
-            (5, PbValue::Varint(0)) => {} // default permission_id = 0
+            (5, PbValue::Varint(0)) => {
+                if seen_perm_id {
+                    return Err(SignerError::Permanent(
+                        "TRON protobuf duplicate permission_id".into(),
+                    ));
+                }
+                seen_perm_id = true;
+            }
             (5, _) => {
                 return Err(SignerError::Permanent(
                     "TRON protobuf unexpected non-zero permission_id".into(),
                 ));
             }
-            _ => {}
+            _ => {
+                return Err(SignerError::Permanent(format!(
+                    "TRON protobuf Contract contains unexpected/forbidden field {field_num}"
+                )));
+            }
         }
     }
     let any_bytes = param_any_bytes
@@ -334,11 +400,9 @@ pub fn verify_tron_raw_data_protobuf(
                 "TRON protobuf type mismatch: expected 31 (TriggerSmartContract), got {contract_type:?}"
             )));
         }
-        if let Some(url) = type_url
-            && url != b"type.googleapis.com/protocol.TriggerSmartContract"
-        {
+        if type_url != Some(b"type.googleapis.com/protocol.TriggerSmartContract".as_slice()) {
             return Err(SignerError::Permanent(
-                "TRON protobuf Any.type_url mismatch for TriggerSmartContract".into(),
+                "TRON protobuf Any.type_url missing or mismatch for TriggerSmartContract".into(),
             ));
         }
         let expected_contract = tron_addr_bytes21(contract_b58)?;
@@ -349,7 +413,7 @@ pub fn verify_tron_raw_data_protobuf(
         .map_err(|e| SignerError::Permanent(format!("invalid expected TRC-20 data: {e}")))?;
 
         let mut pb_contract: Option<&[u8]> = None;
-        let mut pb_call_value: u64 = 0;
+        let mut pb_call_value: Option<u64> = None;
         let mut pb_data: Option<&[u8]> = None;
         for (field_num, wire) in parse_protobuf_fields(val_bytes)? {
             match (field_num, wire) {
@@ -367,7 +431,13 @@ pub fn verify_tron_raw_data_protobuf(
                         ));
                     }
                 }
-                (3, PbValue::Varint(v)) => pb_call_value = v,
+                (3, PbValue::Varint(v)) => {
+                    if pb_call_value.replace(v).is_some() {
+                        return Err(SignerError::Permanent(
+                            "TRON TriggerSmartContract duplicate call_value".into(),
+                        ));
+                    }
+                }
                 (4, PbValue::Bytes(b)) => {
                     if pb_data.replace(b).is_some() {
                         return Err(SignerError::Permanent(
@@ -382,6 +452,7 @@ pub fn verify_tron_raw_data_protobuf(
                 }
             }
         }
+        let pb_call_value = pb_call_value.unwrap_or(0);
         if pb_owner != Some(expected_owner.as_slice()) {
             return Err(SignerError::Permanent(
                 "TRON raw_data_hex owner_address mismatch (refusing to sign)".into(),
@@ -408,11 +479,9 @@ pub fn verify_tron_raw_data_protobuf(
                 "TRON protobuf type mismatch: expected 1 (TransferContract), got {contract_type:?}"
             )));
         }
-        if let Some(url) = type_url
-            && url != b"type.googleapis.com/protocol.TransferContract"
-        {
+        if type_url != Some(b"type.googleapis.com/protocol.TransferContract".as_slice()) {
             return Err(SignerError::Permanent(
-                "TRON protobuf Any.type_url mismatch for TransferContract".into(),
+                "TRON protobuf Any.type_url missing or mismatch for TransferContract".into(),
             ));
         }
         let expected_to = tron_addr_bytes21(&intent.to_address)?;
@@ -488,7 +557,19 @@ fn parse_protobuf_fields(input: &[u8]) -> Result<Vec<(u64, PbValue<'_>)>, Signer
     let mut pos = 0usize;
     while pos < input.len() {
         let tag = read_varint(input, &mut pos)?;
+        // CRITICAL: Enforce 32-bit canonical Protobuf tags (`tag <= u32::MAX`, `1 <= field_num <= 2^29-1`)
+        // to eliminate 32-bit tag truncation differentials against `java-tron`'s CodedInputStream.readTag().
+        if tag > u64::from(u32::MAX) {
+            return Err(SignerError::Permanent(
+                "protobuf tag exceeds 32-bit limit (potential parser differential attack)".into(),
+            ));
+        }
         let field_num = tag >> 3;
+        if field_num == 0 || field_num > 536_870_911 {
+            return Err(SignerError::Permanent(format!(
+                "invalid protobuf field number {field_num}"
+            )));
+        }
         let wire_type = tag & 0x07;
         match wire_type {
             0 => {
@@ -532,13 +613,23 @@ fn parse_protobuf_fields(input: &[u8]) -> Result<Vec<(u64, PbValue<'_>)>, Signer
 }
 
 fn read_varint(input: &[u8], pos: &mut usize) -> Result<u64, SignerError> {
+    let start = *pos;
     let mut result = 0u64;
     let mut shift = 0u32;
     while *pos < input.len() && shift < 64 {
         let b = input[*pos];
         *pos += 1;
+        // Reject 10th-byte overflow bits (> 0x01)
+        if shift == 63 && b > 0x01 {
+            return Err(SignerError::Permanent("overflowing protobuf varint".into()));
+        }
         result |= u64::from(b & 0x7f) << shift;
         if b & 0x80 == 0 {
+            // Reject non-canonical (overlong) varint encodings with redundant leading zero groups
+            let bytes_read = *pos - start;
+            if bytes_read > 1 && b == 0 {
+                return Err(SignerError::Permanent("non-canonical overlong protobuf varint".into()));
+            }
             return Ok(result);
         }
         shift += 7;
@@ -627,6 +718,8 @@ pub async fn sign_and_broadcast_tron(
     dry_run: bool,
 ) -> Result<SignedTxReceipt, SignerError> {
     let from_address = tron_address_from_key(key)?;
+    let verified_urls = verify_tron_api_urls_network(http, api_urls, api_key, intent.network).await?;
+    let api_urls = verified_urls.as_slice();
     if intent.amount_atomic.0 == 0 {
         return Err(SignerError::Permanent(
             "TRON transfer amount must be > 0".into(),
@@ -726,7 +819,7 @@ pub async fn sign_and_broadcast_tron(
         });
     }
 
-    let bcast = match tron_post(
+    let (bcast, used_endpoint_idx) = match tron_post_with_index(
         http,
         api_urls,
         api_key,
@@ -781,11 +874,39 @@ pub async fn sign_and_broadcast_tron(
                 broadcasted: true,
             });
         }
+        // Sleep briefly and probe chain by deterministic txID before declaring Permanent failure
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if let Ok(found) = tron_post(
+            http,
+            api_urls,
+            api_key,
+            "/wallet/gettransactionbyid",
+            json!({ "value": tx_id }),
+        )
+        .await
+            && found.get("txID").and_then(Value::as_str).is_some()
+        {
+            return Ok(SignedTxReceipt {
+                tx_hash: tx_id,
+                from_address,
+                raw_tx: signed_json,
+                estimated_fee_atomic: None,
+                broadcasted: true,
+            });
+        }
         let msg_hex = bcast.get("message").and_then(Value::as_str).unwrap_or("");
         let msg = hex::decode(msg_hex)
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .unwrap_or_else(|| msg_hex.to_string());
+        // If we failed over to a backup endpoint (idx > 0), endpoint 0 may have accepted the tx before timing out!
+        // Never return Permanent on failover so LocalSpendLedger keeps payout_id locked and prevents double-spend.
+        if used_endpoint_idx > 0 {
+            return Err(SignerError::BroadcastUncertain {
+                tx_hash: tx_id,
+                message: format!("TRON failover broadcast rejected ({code}): {msg}"),
+            });
+        }
         return Err(SignerError::Permanent(format!(
             "TRON broadcast rejected ({code}): {msg}"
         )));
@@ -829,18 +950,22 @@ pub async fn check_tron_tx_confirmation(
         .get("fee")
         .and_then(Value::as_u64)
         .map(|f| AtomicAmount(u128::from(f)));
+    let top_res = info.get("result").and_then(Value::as_str);
     let receipt_res = info.pointer("/receipt/result").and_then(Value::as_str);
-    let failed = matches!(
-        receipt_res,
-        Some(r) if r != "SUCCESS" && r != "DEFAULT"
-    );
+    let failed = top_res == Some("FAILED")
+        || matches!(
+            receipt_res,
+            Some(r) if r != "SUCCESS" && r != "DEFAULT"
+        );
 
     if failed {
         return Ok(TxConfirmation {
             confirmed: false,
             failed_on_chain: true,
             fee_atomic: fee,
-            error: Some(format!("TRON transaction failed on-chain: {receipt_res:?}")),
+            error: Some(format!(
+                "TRON transaction failed on-chain: result={top_res:?} receipt={receipt_res:?}"
+            )),
         });
     }
 
@@ -892,6 +1017,73 @@ async fn select_tron_trc20_fee_limit(
     FALLBACK_TIERS[idx].min(MAX_TRON_FEE_LIMIT_SUN)
 }
 
+pub async fn verify_tron_api_urls_network(
+    http: &Client,
+    api_urls: &[String],
+    api_key: &str,
+    network: crate::domain::Network,
+) -> Result<Vec<String>, SignerError> {
+    if api_urls.is_empty() {
+        return Err(SignerError::Permanent(
+            "no TRON API URLs configured".into(),
+        ));
+    }
+    static VERIFIED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, bool)>>> =
+        std::sync::OnceLock::new();
+    let cache = VERIFIED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let want_mainnet = network == crate::domain::Network::Mainnet;
+
+    let mut verified_urls = Vec::new();
+    let mut last_transient = String::new();
+    for base in api_urls {
+        if cache
+            .lock()
+            .map(|c| c.contains(&(base.clone(), want_mainnet)))
+            .unwrap_or(false)
+        {
+            verified_urls.push(base.clone());
+            continue;
+        }
+        let url = format!("{}/wallet/getblockbynum", base.trim_end_matches('/'));
+        let mut req = http.post(&url).json(&json!({ "num": 0 }));
+        if !api_key.is_empty() {
+            req = req.header("TRON-PRO-API-KEY", api_key);
+        }
+        match req.send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok) => match ok.json::<Value>().await {
+                    Ok(val) => {
+                        let Some(block_id) = val.get("blockID").and_then(Value::as_str) else {
+                            last_transient = format!("TRON getblockbynum(0) missing blockID on {base}");
+                            continue;
+                        };
+                        let id_lc = block_id.to_ascii_lowercase();
+                        let is_mainnet = id_lc == crate::chains::tron::TRON_MAINNET_GENESIS_BLOCK_ID;
+                        if want_mainnet != is_mainnet || id_lc.is_empty() {
+                            return Err(SignerError::Permanent(format!(
+                                "TRON API genesis blockID mismatch on {base} for network {network}: got {id_lc}"
+                            )));
+                        }
+                        if let Ok(mut c) = cache.lock() {
+                            c.insert((base.clone(), want_mainnet));
+                        }
+                        verified_urls.push(base.clone());
+                    }
+                    Err(e) => last_transient = e.to_string(),
+                },
+                Err(e) => last_transient = e.to_string(),
+            },
+            Err(e) => last_transient = e.to_string(),
+        }
+    }
+    if verified_urls.is_empty() {
+        return Err(SignerError::Transient(format!(
+            "failed to verify TRON genesis blockID on any endpoint: {last_transient}"
+        )));
+    }
+    Ok(verified_urls)
+}
+
 async fn tron_post(
     http: &Client,
     api_urls: &[String],
@@ -899,6 +1091,18 @@ async fn tron_post(
     path: &str,
     body: Value,
 ) -> Result<Value, SignerError> {
+    tron_post_with_index(http, api_urls, api_key, path, body)
+        .await
+        .map(|(v, _)| v)
+}
+
+async fn tron_post_with_index(
+    http: &Client,
+    api_urls: &[String],
+    api_key: &str,
+    path: &str,
+    body: Value,
+) -> Result<(Value, usize), SignerError> {
     if api_urls.is_empty() {
         return Err(SignerError::Permanent(format!(
             "no TRON API URLs configured for {path}"
@@ -914,7 +1118,7 @@ async fn tron_post(
         match req.send().await {
             Ok(resp) => match resp.error_for_status() {
                 Ok(ok) => match ok.json::<Value>().await {
-                    Ok(v) => return Ok(v),
+                    Ok(v) => return Ok((v, i)),
                     Err(e) => last_err = e.to_string(),
                 },
                 Err(e) => last_err = e.to_string(),
@@ -1007,7 +1211,8 @@ mod tests {
             tc.extend_from_slice(&pb_bytes(1, &from21));
             tc.extend_from_slice(&pb_bytes(2, dest21));
             tc.extend_from_slice(&pb_varint_field(3, amt));
-            let any = pb_bytes(2, &tc);
+            let mut any = pb_bytes(1, b"type.googleapis.com/protocol.TransferContract");
+            any.extend_from_slice(&pb_bytes(2, &tc));
             let mut contract = pb_varint_field(1, 1); // TransferContract
             contract.extend_from_slice(&pb_bytes(2, &any));
             hex::encode(pb_bytes(11, &contract))
@@ -1060,6 +1265,30 @@ mod tests {
         overflow_pb.extend_from_slice(&pb_varint(u64::MAX));
         assert!(
             verify_tron_raw_data_protobuf(&hex::encode(overflow_pb), &from_addr, &intent, None)
+                .is_err()
+        );
+
+        // CRITICAL regression: 32-bit tag truncation differential (tag = 0x1_0000_0090 truncates to field 18 fee_limit in java-tron!)
+        let mut trunc_tag_attack = hex::decode(&valid_hex).unwrap();
+        trunc_tag_attack.extend_from_slice(&pb_varint(0x1_0000_0090));
+        trunc_tag_attack.extend_from_slice(&pb_varint(999_999_999_999));
+        assert!(
+            verify_tron_raw_data_protobuf(
+                &hex::encode(trunc_tag_attack),
+                &from_addr,
+                &intent,
+                None
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("32-bit")
+        );
+
+        // Unknown/forbidden field (e.g. field 12 scripts) must be rejected
+        let mut with_scripts = hex::decode(&valid_hex).unwrap();
+        with_scripts.extend_from_slice(&pb_bytes(12, b"evil"));
+        assert!(
+            verify_tron_raw_data_protobuf(&hex::encode(with_scripts), &from_addr, &intent, None)
                 .is_err()
         );
     }

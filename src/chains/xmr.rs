@@ -5,12 +5,14 @@ use crate::domain::{
     AddressMode, AtomicAmount, Chain, ChainError, DepositTarget, Invoice, Network, ObservedTransfer,
 };
 use crate::storage::Storage;
-use crate::xmr_crypto::{ParsedOutput, XmrViewKeys, decode_hex32, scan_tx_outputs};
+use crate::xmr_crypto::{
+    ParsedOutput, XmrViewKeys, decode_hex32, scan_tx_outputs_with_vout_count,
+};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
@@ -21,6 +23,7 @@ const MAX_BLOCK_CACHE: usize = 128;
 struct CachedTx {
     tx_hash: String,
     extra: Vec<u8>,
+    total_vouts: usize,
     outputs: Vec<OwnedOutput>,
 }
 
@@ -42,6 +45,7 @@ pub struct XmrAdapter {
     http: Client,
     /// Lightweight in-memory block cache (height -> parsed non-coinbase txs) to avoid re-fetching the same block from remote monerod
     block_cache: Arc<RwLock<BTreeMap<u64, Vec<CachedTx>>>>,
+    verified_urls: Arc<RwLock<HashSet<String>>>,
 }
 
 impl XmrAdapter {
@@ -54,7 +58,55 @@ impl XmrAdapter {
             keys,
             http,
             block_cache: Arc::new(RwLock::new(BTreeMap::new())),
+            verified_urls: Arc::new(RwLock::new(HashSet::new())),
         })
+    }
+
+    async fn verify_daemon_network(&self, base: &str) -> Result<(), String> {
+        if self.verified_urls.read().await.contains(base) {
+            return Ok(());
+        }
+        let url = format!("{}/json_rpc", base.trim_end_matches('/'));
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": "0",
+            "method": "get_info",
+            "params": {},
+        });
+        let resp = self
+            .http
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        let parsed: DaemonRpcResp = resp.json().await.map_err(|e| e.to_string())?;
+        let info = parsed
+            .result
+            .ok_or_else(|| "monerod get_info missing result".to_string())?;
+        let is_mainnet = info.get("mainnet").and_then(Value::as_bool).unwrap_or(false);
+        let is_stagenet = info
+            .get("stagenet")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_testnet = info
+            .get("testnet")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ok = match self.network {
+            Network::Mainnet => is_mainnet && !is_stagenet && !is_testnet,
+            Network::Testnet => (is_stagenet || is_testnet) && !is_mainnet,
+        };
+        if !ok {
+            return Err(format!(
+                "monerod network mismatch for {}: mainnet={is_mainnet}, stagenet={is_stagenet}, testnet={is_testnet}",
+                self.network
+            ));
+        }
+        self.verified_urls.write().await.insert(base.to_string());
+        Ok(())
     }
 
     async fn daemon_json_rpc(&self, method: &str, params: Value) -> Result<Value, ChainError> {
@@ -66,6 +118,13 @@ impl XmrAdapter {
         });
         let mut last_err = String::new();
         for (i, base) in self.cfg.daemon_urls.iter().enumerate() {
+            if let Err(e) = self.verify_daemon_network(base).await {
+                last_err = e;
+                if i + 1 < self.cfg.daemon_urls.len() {
+                    warn!(chain = "xmr", method, url = base, error = %last_err, "monerod network check failed, failing over");
+                }
+                continue;
+            }
             let url = format!("{}/json_rpc", base.trim_end_matches('/'));
             match self.http.post(&url).json(&body).send().await {
                 Ok(resp) => match resp.error_for_status() {
@@ -97,6 +156,13 @@ impl XmrAdapter {
     async fn daemon_post(&self, endpoint: &str, body: Value) -> Result<Value, ChainError> {
         let mut last_err = String::new();
         for (i, base) in self.cfg.daemon_urls.iter().enumerate() {
+            if let Err(e) = self.verify_daemon_network(base).await {
+                last_err = e;
+                if i + 1 < self.cfg.daemon_urls.len() {
+                    warn!(chain = "xmr", endpoint, url = base, error = %last_err, "monerod network check failed, failing over");
+                }
+                continue;
+            }
             let url = format!("{}{endpoint}", base.trim_end_matches('/'));
             match self.http.post(&url).json(&body).send().await {
                 Ok(resp) => match resp.error_for_status() {
@@ -240,6 +306,10 @@ struct DaemonRpcErr {
 #[derive(Deserialize)]
 struct MoneroTxJson {
     #[serde(default)]
+    unlock_time: u64,
+    #[serde(default)]
+    vin: Vec<Value>,
+    #[serde(default)]
     vout: Vec<MoneroVout>,
     #[serde(default)]
     extra: Vec<u8>,
@@ -282,13 +352,26 @@ struct MoneroEcdhInfo {
 
 fn parse_monero_tx_json(tx_hash: &str, as_json: &str) -> Option<CachedTx> {
     let parsed: MoneroTxJson = serde_json::from_str(as_json).ok()?;
+    // CRITICAL: Reject locked outputs (`unlock_time != 0`) so an attacker cannot pay with funds frozen for centuries
+    if parsed.unlock_time != 0 {
+        return None;
+    }
+    // CRITICAL: Reject coinbase (miner) transactions (60-block maturity, non-RingCT plain amounts)
+    if parsed
+        .vin
+        .iter()
+        .any(|v| v.get("gen").is_some())
+    {
+        return None;
+    }
     let rct_type = parsed
         .rct_signatures
         .as_ref()
         .map(|r| r.rct_type)
         .unwrap_or(0);
+    let total_vouts = parsed.vout.len();
 
-    let mut outputs = Vec::with_capacity(parsed.vout.len());
+    let mut outputs = Vec::with_capacity(total_vouts);
     for (idx, vout) in parsed.vout.into_iter().enumerate() {
         let (key_hex, view_tag) = if let Some(tk) = vout.target.tagged_key {
             let vt = u8::from_str_radix(tk.view_tag.trim(), 16).ok();
@@ -329,8 +412,9 @@ fn parse_monero_tx_json(tx_hash: &str, as_json: &str) -> Option<CachedTx> {
     }
 
     Some(CachedTx {
-        tx_hash: tx_hash.to_string(),
+        tx_hash: tx_hash.to_ascii_lowercase(),
         extra: parsed.extra,
+        total_vouts,
         outputs,
     })
 }
@@ -339,7 +423,7 @@ fn scan_cached_tx(
     keys: &XmrViewKeys,
     tx: &CachedTx,
     watched_spend_keys: &HashMap<[u8; 32], String>,
-) -> Vec<(String, i64, u64)> {
+) -> Vec<(String, i64, u64, String)> {
     let borrowed: Vec<ParsedOutput<'_>> = tx
         .outputs
         .iter()
@@ -355,9 +439,16 @@ fn scan_cached_tx(
         })
         .collect();
 
-    scan_tx_outputs(keys, &tx.extra, &borrowed, watched_spend_keys)
+    scan_tx_outputs_with_vout_count(keys, &tx.extra, &borrowed, tx.total_vouts, watched_spend_keys)
         .into_iter()
-        .map(|m| (m.invoice_id, m.output_index, m.amount_piconero))
+        .map(|m| {
+            (
+                m.invoice_id,
+                m.output_index,
+                m.amount_piconero,
+                hex::encode(m.target_key),
+            )
+        })
         .collect()
 }
 
@@ -440,7 +531,8 @@ impl ChainAdapter for XmrAdapter {
             let txs = self.load_block_txs(height, tip).await?;
             let confs = tip.saturating_sub(height) + 1;
             for tx in &txs {
-                for (inv_id, out_idx, amount) in scan_cached_tx(&self.keys, tx, &watched_spend_keys)
+                for (inv_id, out_idx, amount, target_key_hex) in
+                    scan_cached_tx(&self.keys, tx, &watched_spend_keys)
                 {
                     let req_conf = invoice_req_confs
                         .get(&inv_id)
@@ -454,6 +546,7 @@ impl ChainAdapter for XmrAdapter {
                         block_hash: None,
                         confirmations: confs,
                         is_confirmed: confs >= req_conf,
+                        stealth_key: Some(target_key_hex),
                     });
                 }
             }
@@ -462,7 +555,9 @@ impl ChainAdapter for XmrAdapter {
         // 2. Best-effort txpool scan (0-conf fast detection; silently skipped on restricted public nodes)
         let pool_txs = self.fetch_txpool_txs().await;
         for tx in &pool_txs {
-            for (inv_id, out_idx, amount) in scan_cached_tx(&self.keys, tx, &watched_spend_keys) {
+            for (inv_id, out_idx, amount, target_key_hex) in
+                scan_cached_tx(&self.keys, tx, &watched_spend_keys)
+            {
                 results.entry(inv_id).or_default().push(ObservedTransfer {
                     tx_hash: tx.tx_hash.clone(),
                     output_index: out_idx,
@@ -471,6 +566,7 @@ impl ChainAdapter for XmrAdapter {
                     block_hash: None,
                     confirmations: 0,
                     is_confirmed: false,
+                    stealth_key: Some(target_key_hex),
                 });
             }
         }
@@ -483,6 +579,17 @@ impl ChainAdapter for XmrAdapter {
         invoice: &Invoice,
         tx_hash: &str,
     ) -> Result<Vec<ObservedTransfer>, ChainError> {
+        let canon_hash = tx_hash
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| tx_hash.trim().strip_prefix("0X"))
+            .unwrap_or(tx_hash.trim())
+            .to_ascii_lowercase();
+        if canon_hash.len() != 64 || !canon_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(ChainError::Permanent(
+                "invalid XMR tx_hash: expected 64 hex chars".into(),
+            ));
+        }
         let d_bytes = decode_hex32(&invoice.watch_address, "watch_address")
             .map_err(|e| ChainError::Permanent(e.to_string()))?;
         let mut watched = HashMap::new();
@@ -491,7 +598,7 @@ impl ChainAdapter for XmrAdapter {
         let raw = self
             .daemon_post(
                 "/get_transactions",
-                json!({ "txs_hashes": [tx_hash], "decode_as_json": true }),
+                json!({ "txs_hashes": [&canon_hash], "decode_as_json": true }),
             )
             .await?;
         let entry = raw
@@ -499,22 +606,41 @@ impl ChainAdapter for XmrAdapter {
             .and_then(Value::as_array)
             .and_then(|a| a.first())
             .ok_or_else(|| ChainError::Permanent("XMR transaction not found on daemon".into()))?;
+        if entry
+            .get("double_spend_seen")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Err(ChainError::Permanent(
+                "XMR transaction flagged as double_spend_seen by daemon".into(),
+            ));
+        }
         let as_json = entry
             .get("as_json")
             .and_then(Value::as_str)
             .ok_or_else(|| ChainError::Permanent("missing XMR tx as_json".into()))?;
         let blk_height = entry.get("block_height").and_then(Value::as_i64);
-        let confs = entry
-            .get("confirmations")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
         let in_pool = entry
             .get("in_pool")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let mut confs = entry
+            .get("confirmations")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if !in_pool && confs == 0 && let Some(bh) = blk_height.filter(|&h| h >= 0) {
+            let tip = self.tip_height().await?;
+            if tip >= bh as u64 {
+                confs = tip - bh as u64 + 1;
+            }
+        }
 
-        let cached = parse_monero_tx_json(tx_hash, as_json)
-            .ok_or_else(|| ChainError::Permanent("failed to parse XMR tx json".into()))?;
+        let cached = parse_monero_tx_json(&canon_hash, as_json).ok_or_else(|| {
+            ChainError::Permanent(
+                "XMR transaction rejected (unparseable, locked unlock_time != 0, or coinbase)"
+                    .into(),
+            )
+        })?;
         let hits = scan_cached_tx(&self.keys, &cached, &watched);
         if hits.is_empty() {
             return Err(ChainError::Permanent(
@@ -524,14 +650,15 @@ impl ChainAdapter for XmrAdapter {
 
         Ok(hits
             .into_iter()
-            .map(|(_, out_idx, amt)| ObservedTransfer {
-                tx_hash: tx_hash.to_string(),
+            .map(|(_, out_idx, amt, target_key_hex)| ObservedTransfer {
+                tx_hash: canon_hash.clone(),
                 output_index: out_idx,
                 amount: AtomicAmount(u128::from(amt)),
                 block_height: if in_pool { None } else { blk_height },
                 block_hash: None,
                 confirmations: confs,
                 is_confirmed: !in_pool && confs >= invoice.required_confirmations,
+                stealth_key: Some(target_key_hex),
             })
             .collect())
     }

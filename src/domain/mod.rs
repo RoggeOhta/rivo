@@ -12,8 +12,9 @@ pub use invoice::{
     WebhookEventType, evaluate_invoice_state,
 };
 pub use payout::{
-    Payout, PayoutKind, PayoutPolicy, PayoutStatus, PayoutWebhookEventType, PolicyApprovalOutcome,
-    evaluate_payout_policy, validate_chain_address,
+    LimitScope, Payout, PayoutKind, PayoutPolicy, PayoutStatus, PayoutWebhookEventType,
+    PolicyApprovalOutcome, daily_limit_scope, evaluate_payout_policy,
+    evaluate_payout_policy_decimal, evaluate_payout_policy_dual_decimal, validate_chain_address,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -266,6 +267,8 @@ pub struct ObservedTransfer {
     pub block_hash: Option<String>,
     pub confirmations: u64,
     pub is_confirmed: bool,
+    /// Optional Monero one-time stealth output public key `P` (hex) for Burning Bug deduplication
+    pub stealth_key: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]

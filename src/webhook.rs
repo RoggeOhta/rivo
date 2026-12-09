@@ -1,5 +1,8 @@
 use crate::alerts::AlertService;
-use crate::security::{WebhookSsrfPolicy, validate_webhook_url};
+use crate::security::{
+    WebhookSsrfPolicy, build_pinned_webhook_client, resolve_and_validate_webhook_url,
+    sanitize_url_for_log,
+};
 use crate::storage::{Storage, WebhookOutboxItem};
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt};
@@ -40,6 +43,7 @@ pub async fn run_webhook_dispatcher(
     http: Client,
     webhook_secrets: Vec<String>,
     header_prefix: String,
+    user_agent: String,
     epay_key: String,
     ssrf_policy: WebhookSsrfPolicy,
     alerts: AlertService,
@@ -85,6 +89,7 @@ pub async fn run_webhook_dispatcher(
                 let http = &http;
                 let webhook_secrets = &webhook_secrets;
                 let header_prefix = &header_prefix;
+                let user_agent = &user_agent;
                 let epay_key = &epay_key;
                 let ssrf_policy = &ssrf_policy;
                 let alerts = &alerts;
@@ -94,6 +99,7 @@ pub async fn run_webhook_dispatcher(
                         http,
                         webhook_secrets,
                         header_prefix,
+                        user_agent,
                         epay_key,
                         ssrf_policy,
                         alerts,
@@ -112,6 +118,7 @@ async fn deliver_one(
     http: &Client,
     secrets: &[String],
     header_prefix: &str,
+    user_agent: &str,
     epay_key: &str,
     ssrf_policy: &WebhookSsrfPolicy,
     alerts: &AlertService,
@@ -119,15 +126,27 @@ async fn deliver_one(
 ) {
     let now = Utc::now().timestamp();
 
-    // Re-validate SSRF right before delivery to guard against DNS rebinding
-    if let Err(err_msg) = validate_webhook_url(&item.webhook_url, ssrf_policy).await {
-        schedule_retry(storage, alerts, item, &err_msg, now).await;
-        return;
-    }
+    // Resolve and validate SSRF right before delivery, then pin the validated IP(s) on a fail-closed
+    // no-redirect, no-proxy outbound client to eliminate DNS-rebinding TOCTOU and trailing-dot bypasses.
+    let resolved = match resolve_and_validate_webhook_url(&item.webhook_url, ssrf_policy).await {
+        Ok(target) => target,
+        Err(err_msg) => {
+            schedule_retry(storage, alerts, item, &err_msg, now).await;
+            return;
+        }
+    };
+    let pinned_http = match build_pinned_webhook_client(&resolved, http, user_agent) {
+        Ok(c) => c,
+        Err(err_msg) => {
+            schedule_retry(storage, alerts, item, &err_msg, now).await;
+            return;
+        }
+    };
+    let safe_url = sanitize_url_for_log(&item.webhook_url);
 
     if item.event_type == crate::epay::EPAY_EVENT_TYPE {
         match crate::epay::deliver_epay_notify(
-            http,
+            &pinned_http,
             &item.webhook_url,
             &item.payload_json,
             epay_key,
@@ -138,7 +157,7 @@ async fn deliver_one(
                 if let Err(e) = storage.mark_webhook_delivered(&item.id, now).await {
                     warn!(outbox_id = %item.id, error = %e, "failed to mark epay notify delivered");
                 } else {
-                    info!(outbox_id = %item.id, url = %item.webhook_url, "epay notify delivered");
+                    info!(outbox_id = %item.id, url = %safe_url, "epay notify delivered");
                 }
             }
             Err(err_msg) => {
@@ -156,7 +175,7 @@ async fn deliver_one(
         prefix
     };
 
-    let res = http
+    let res = pinned_http
         .post(&item.webhook_url)
         .timeout(Duration::from_secs(10))
         .header("Content-Type", "application/json")
@@ -173,7 +192,7 @@ async fn deliver_one(
             if let Err(e) = storage.mark_webhook_delivered(&item.id, now).await {
                 warn!(outbox_id = %item.id, error = %e, "failed to mark webhook delivered");
             } else {
-                info!(outbox_id = %item.id, event = %item.event_type, url = %item.webhook_url, "webhook delivered");
+                info!(outbox_id = %item.id, event = %item.event_type, url = %safe_url, "webhook delivered");
             }
         }
         Ok(resp) => {
@@ -181,7 +200,7 @@ async fn deliver_one(
             schedule_retry(storage, alerts, item, &err_msg, now).await;
         }
         Err(e) => {
-            schedule_retry(storage, alerts, item, &e.to_string(), now).await;
+            schedule_retry(storage, alerts, item, &e.without_url().to_string(), now).await;
         }
     }
 }
@@ -228,11 +247,12 @@ async fn schedule_retry(
             .as_deref()
             .or(item.payout_id.as_deref())
             .unwrap_or(&item.id);
+        let safe_url = sanitize_url_for_log(&item.webhook_url);
         alerts.notify_webhook_dead_letter(
             &item.id,
             entity_id,
             &item.event_type,
-            &item.webhook_url,
+            &safe_url,
             err_msg,
         );
     }

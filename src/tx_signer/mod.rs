@@ -186,8 +186,10 @@ pub fn derive_secp256k1_privkey_from_xprv(
     let child = xprv
         .derive_child(child_num)
         .map_err(|e| SignerError::Permanent(format!("xprv child derivation failed: {e}")))?;
+    let mut raw = child.to_bytes();
     let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&child.to_bytes());
+    bytes.copy_from_slice(&raw);
+    raw.zeroize();
     Ok(SecretKeyBytes(bytes))
 }
 
@@ -203,12 +205,14 @@ pub fn derive_secp256k1_privkey_from_mnemonic(
     let full_path = format!("{}/{}", path_prefix.trim_end_matches('/'), index);
     let path = DerivationPath::from_str(&full_path)
         .map_err(|e| SignerError::Permanent(format!("invalid derivation path {full_path}: {e}")))?;
-    let derived = XPrv::derive_from_path(seed, &path);
+    let derived = XPrv::derive_from_path(&seed[..], &path);
     seed.zeroize();
     let xprv =
         derived.map_err(|e| SignerError::Permanent(format!("BIP-32 derivation failed: {e}")))?;
+    let mut raw = xprv.to_bytes();
     let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&xprv.to_bytes());
+    bytes.copy_from_slice(&raw);
+    raw.zeroize();
     Ok(SecretKeyBytes(bytes))
 }
 
@@ -244,8 +248,12 @@ fn slip0010_derive_ed25519(seed: &[u8], hardened_path: &[u32]) -> Result<[u8; 32
         let hardened = idx | 0x8000_0000;
         data[33..37].copy_from_slice(&hardened.to_be_bytes());
 
-        let mut child_mac = HmacSha512::new_from_slice(&chain_code)
-            .map_err(|_| SignerError::Permanent("hmac child init failed".into()))?;
+        let Ok(mut child_mac) = HmacSha512::new_from_slice(&chain_code) else {
+            data.zeroize();
+            key.zeroize();
+            chain_code.zeroize();
+            return Err(SignerError::Permanent("hmac child init failed".into()));
+        };
         child_mac.update(&data);
         let mut child_i = child_mac.finalize().into_bytes();
         key.copy_from_slice(&child_i[..32]);

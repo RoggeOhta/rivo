@@ -1,9 +1,10 @@
 use crate::config::SignerAppConfig;
-use crate::domain::{AtomicAmount, Chain, evaluate_payout_policy};
+use crate::domain::{AtomicAmount, Chain};
 use crate::payout_api::PayoutView;
 use crate::security::jittered_duration;
 use crate::tx_signer::evm::{
-    check_evm_tx_confirmation, evm_address_from_key, sign_and_broadcast_evm,
+    EvmFeeBounds, check_evm_tx_confirmation, evm_address_from_key,
+    sign_and_broadcast_evm_with_bounds,
 };
 use crate::tx_signer::sol::{
     check_sol_tx_confirmation, sign_and_broadcast_sol, sol_address_from_key,
@@ -12,11 +13,12 @@ use crate::tx_signer::tron::{
     check_tron_tx_confirmation, sign_and_broadcast_tron, tron_address_from_key,
 };
 use crate::tx_signer::{
-    SecretKeyBytes, SignedTxReceipt, SignerError, TransferIntent, TxConfirmation,
+    SecretKeyBytes, SecretString, SignedTxReceipt, SignerError, TransferIntent, TxConfirmation,
     parse_hex_privkey, parse_sol_privkey,
 };
 use chrono::Utc;
 use reqwest::Client;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -35,17 +37,29 @@ pub struct SignerKeyRing {
 
 impl SignerKeyRing {
     pub fn from_env() -> Result<Self, SignerError> {
-        let evm = match std::env::var("RIVO_SIGNER_EVM_KEY") {
-            Ok(v) if !v.trim().is_empty() => Some(parse_hex_privkey(&v)?),
-            _ => None,
+        let evm = match std::env::var("RIVO_SIGNER_EVM_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(SecretString::new)
+        {
+            Some(sec) => Some(parse_hex_privkey(sec.as_str())?),
+            None => None,
         };
-        let tron = match std::env::var("RIVO_SIGNER_TRON_KEY") {
-            Ok(v) if !v.trim().is_empty() => Some(parse_hex_privkey(&v)?),
-            _ => None,
+        let tron = match std::env::var("RIVO_SIGNER_TRON_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(SecretString::new)
+        {
+            Some(sec) => Some(parse_hex_privkey(sec.as_str())?),
+            None => None,
         };
-        let sol = match std::env::var("RIVO_SIGNER_SOL_KEY") {
-            Ok(v) if !v.trim().is_empty() => Some(parse_sol_privkey(&v)?),
-            _ => None,
+        let sol = match std::env::var("RIVO_SIGNER_SOL_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(SecretString::new)
+        {
+            Some(sec) => Some(parse_sol_privkey(sec.as_str())?),
+            None => None,
         };
         Ok(Self { evm, tron, sol })
     }
@@ -111,79 +125,296 @@ struct LeaseResp {
 #[derive(Serialize, Deserialize)]
 struct SpendLogEntry {
     ts: i64,
+    #[serde(default)]
+    payout_id: Option<String>,
+    #[serde(default)]
+    tx_hash: Option<String>,
+    #[serde(default)]
+    aborted: bool,
+    #[serde(default)]
+    uncertain: bool,
     chain: Chain,
     asset: String,
+    #[serde(default = "default_legacy_decimals")]
+    decimals: u8,
     amount_atomic: String,
 }
 
-/// Local rolling 24h spend ledger inside the signer process (Defense-in-Depth against compromised gateway).
-/// Optionally persisted to a local JSONL file (`spend_log_path`) so 24h caps survive signer restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SeenPayoutState {
+    Reserved,
+    Broadcasted(String),
+    Uncertain(Option<String>),
+}
+
+fn default_legacy_decimals() -> u8 {
+    6
+}
+
+struct LedgerEntry {
+    ts: i64,
+    payout_id: Option<String>,
+    chain: Chain,
+    asset: String,
+    decimals: u8,
+    amount: AtomicAmount,
+}
+
+/// Durable local rolling 24h spend ledger & `payout_id` deduplication journal inside the isolated signer process
+/// (Defense-in-Depth against compromised/replayed gateway or crash/restart cap resets).
 struct LocalSpendLedger {
-    entries: Vec<(i64, Chain, String, AtomicAmount)>,
+    entries: Vec<LedgerEntry>,
+    /// All payout IDs ever reserved/signed by this signer, distinguishing confirmed Broadcasted from Uncertain/Reserved.
+    seen_payouts: HashMap<String, SeenPayoutState>,
     path: Option<PathBuf>,
 }
 
 impl LocalSpendLedger {
-    fn load(path: Option<&str>) -> Self {
+    fn load(path: Option<&str>) -> Result<Self, String> {
         let path_buf = path
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let mut entries = Vec::new();
+        let mut entries: Vec<LedgerEntry> = Vec::new();
+        let mut seen_payouts: HashMap<String, SeenPayoutState> = HashMap::new();
         if let Some(ref p) = path_buf
-            && let Ok(content) = std::fs::read_to_string(p)
+            && p.exists()
         {
+            // Fail closed if an existing spend ledger cannot be read (prevents silently resetting 24h cap to 0!)
+            let content = std::fs::read_to_string(p).map_err(|e| {
+                format!(
+                    "failed to read signer spend_log_path {}: {e}",
+                    p.display()
+                )
+            })?;
             let cutoff = Utc::now().timestamp() - 86_400;
-            for line in content.lines() {
-                if let Ok(item) = serde_json::from_str::<SpendLogEntry>(line)
-                    && item.ts >= cutoff
-                    && let Ok(amt) = AtomicAmount::parse_atomic_str(&item.amount_atomic)
-                {
-                    entries.push((item.ts, item.chain, item.asset, amt));
+            for (line_no, line) in content.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let item = serde_json::from_str::<SpendLogEntry>(trimmed).map_err(|e| {
+                    format!(
+                        "corrupted signer spend_log_path {} line {}: {e}",
+                        p.display(),
+                        line_no + 1
+                    )
+                })?;
+                if item.aborted {
+                    if let Some(ref pid) = item.payout_id {
+                        seen_payouts.remove(pid);
+                        entries.retain(|e| e.payout_id.as_deref() != Some(pid.as_str()));
+                    }
+                    continue;
+                }
+                if let Some(ref pid) = item.payout_id {
+                    let entry = seen_payouts
+                        .entry(pid.clone())
+                        .or_insert(SeenPayoutState::Reserved);
+                    if item.uncertain {
+                        *entry = SeenPayoutState::Uncertain(item.tx_hash.clone());
+                    } else if let Some(ref tx) = item.tx_hash {
+                        *entry = SeenPayoutState::Broadcasted(tx.clone());
+                    }
+                }
+                if item.ts >= cutoff {
+                    let amt = AtomicAmount::parse_atomic_str(&item.amount_atomic).map_err(|e| {
+                        format!(
+                            "invalid amount_atomic in spend_log_path {} line {}: {e}",
+                            p.display(),
+                            line_no + 1
+                        )
+                    })?;
+                    entries.push(LedgerEntry {
+                        ts: item.ts,
+                        payout_id: item.payout_id,
+                        chain: item.chain,
+                        asset: item.asset,
+                        decimals: item.decimals,
+                        amount: amt,
+                    });
                 }
             }
         }
-        Self {
+        Ok(Self {
             entries,
+            seen_payouts,
             path: path_buf,
-        }
+        })
     }
 
-    fn prune_and_sum(&mut self, chain: Chain, asset: &str, now_ts: i64) -> AtomicAmount {
+    fn previously_seen(&self, payout_id: &str) -> Option<&SeenPayoutState> {
+        self.seen_payouts.get(payout_id)
+    }
+
+    fn prune_and_sum_both_decimal(
+        &mut self,
+        chain: Chain,
+        asset: &str,
+        now_ts: i64,
+    ) -> (Decimal, Decimal) {
         let cutoff = now_ts - 86_400;
-        self.entries.retain(|(ts, _, _, _)| *ts >= cutoff);
-        self.entries
-            .iter()
-            .filter(|(_, c, a, _)| *c == chain && a.eq_ignore_ascii_case(asset))
-            .fold(AtomicAmount::ZERO, |acc, (_, _, _, amt)| {
-                acc.saturating_add(*amt)
-            })
-    }
-
-    fn record(&mut self, now_ts: i64, chain: Chain, asset: String, amount: AtomicAmount) {
-        self.entries.push((now_ts, chain, asset.clone(), amount));
-        if let Some(ref p) = self.path {
-            if let Some(parent) = p.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                let _ = std::fs::create_dir_all(parent);
+        self.entries.retain(|e| e.ts >= cutoff);
+        let canon_asset = asset.trim();
+        let mut chain_total = Decimal::ZERO;
+        let mut asset_total = Decimal::ZERO;
+        for e in &self.entries {
+            if !e.asset.trim().eq_ignore_ascii_case(canon_asset) {
+                continue;
             }
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-            {
-                let rec = SpendLogEntry {
-                    ts: now_ts,
-                    chain,
-                    asset,
-                    amount_atomic: amount.to_string(),
-                };
-                if let Ok(line) = serde_json::to_string(&rec) {
-                    let _ = writeln!(f, "{line}");
+            if let Ok(d) = e.amount.to_decimal(e.decimals) {
+                asset_total = asset_total.checked_add(d).unwrap_or(Decimal::MAX);
+                if e.chain == chain {
+                    chain_total = chain_total.checked_add(d).unwrap_or(Decimal::MAX);
                 }
             }
         }
+        (chain_total, asset_total)
+    }
+
+    /// Durably writes and `fsync`s a pre-broadcast reservation (fail-closed on I/O error!).
+    /// Calling this BEFORE signing/broadcasting ensures crashes/OOMs cannot lose 24h spend or `payout_id` dedup state.
+    fn reserve_before_broadcast(
+        &mut self,
+        now_ts: i64,
+        payout_id: &str,
+        chain: Chain,
+        asset: String,
+        decimals: u8,
+        amount: AtomicAmount,
+    ) -> Result<(), String> {
+        self.persist_entry(&SpendLogEntry {
+            ts: now_ts,
+            payout_id: Some(payout_id.to_string()),
+            tx_hash: None,
+            aborted: false,
+            uncertain: false,
+            chain,
+            asset: asset.clone(),
+            decimals,
+            amount_atomic: amount.to_string(),
+        })?;
+        self.seen_payouts
+            .insert(payout_id.to_string(), SeenPayoutState::Reserved);
+        self.entries.push(LedgerEntry {
+            ts: now_ts,
+            payout_id: Some(payout_id.to_string()),
+            chain,
+            asset,
+            decimals,
+            amount,
+        });
+        Ok(())
+    }
+
+    /// Releases a pre-broadcast reservation ONLY when `sign_and_broadcast_*` returned a guaranteed
+    /// pre-broadcast error (`err.uncertain_tx_hash().is_none()`), so transient pre-broadcast RPC
+    /// errors can safely retry without losing crash-safety.
+    fn abort_pre_broadcast(
+        &mut self,
+        now_ts: i64,
+        payout_id: &str,
+        chain: Chain,
+        asset: String,
+        decimals: u8,
+    ) {
+        self.seen_payouts.remove(payout_id);
+        self.entries
+            .retain(|e| e.payout_id.as_deref() != Some(payout_id));
+        let _ = self.persist_entry(&SpendLogEntry {
+            ts: now_ts,
+            payout_id: Some(payout_id.to_string()),
+            tx_hash: None,
+            aborted: true,
+            uncertain: false,
+            chain,
+            asset,
+            decimals,
+            amount_atomic: "0".into(),
+        });
+    }
+
+    /// Records the broadcasted `tx_hash` for an already-reserved `payout_id` (best-effort append + fsync).
+    fn record_tx_hash(
+        &mut self,
+        now_ts: i64,
+        payout_id: &str,
+        tx_hash: &str,
+        chain: Chain,
+        asset: String,
+        decimals: u8,
+    ) {
+        self.seen_payouts.insert(
+            payout_id.to_string(),
+            SeenPayoutState::Broadcasted(tx_hash.to_string()),
+        );
+        let _ = self.persist_entry(&SpendLogEntry {
+            ts: now_ts,
+            payout_id: Some(payout_id.to_string()),
+            tx_hash: Some(tx_hash.to_string()),
+            aborted: false,
+            uncertain: false,
+            chain,
+            asset,
+            decimals,
+            amount_atomic: "0".into(),
+        });
+    }
+
+    /// Records an UNCERTAIN broadcast `tx_hash` so re-leases report `broadcast_uncertain` (NEVER `broadcasted`).
+    fn record_uncertain_tx_hash(
+        &mut self,
+        now_ts: i64,
+        payout_id: &str,
+        tx_hash: &str,
+        chain: Chain,
+        asset: String,
+        decimals: u8,
+    ) {
+        self.seen_payouts.insert(
+            payout_id.to_string(),
+            SeenPayoutState::Uncertain(Some(tx_hash.to_string())),
+        );
+        let _ = self.persist_entry(&SpendLogEntry {
+            ts: now_ts,
+            payout_id: Some(payout_id.to_string()),
+            tx_hash: Some(tx_hash.to_string()),
+            aborted: false,
+            uncertain: true,
+            chain,
+            asset,
+            decimals,
+            amount_atomic: "0".into(),
+        });
+    }
+
+    fn persist_entry(&self, rec: &SpendLogEntry) -> Result<(), String> {
+        let Some(ref p) = self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating spend_log_path parent dir: {e}"))?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .map_err(|e| format!("failed opening spend_log_path {}: {e}", p.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+        }
+        let line = serde_json::to_string(rec)
+            .map_err(|e| format!("failed serializing spend log entry: {e}"))?;
+        writeln!(f, "{line}")
+            .map_err(|e| format!("failed writing spend_log_path {}: {e}", p.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("failed fsyncing spend_log_path {}: {e}", p.display()))?;
+        Ok(())
     }
 }
 
@@ -224,7 +455,7 @@ pub async fn run_signer_worker(
         .user_agent(ua)
         .build()?;
 
-    let mut ledger = LocalSpendLedger::load(cfg.spend_log_path.as_deref());
+    let mut ledger = LocalSpendLedger::load(cfg.spend_log_path.as_deref())?;
     let mut last_confirm_poll = 0i64;
     let mut chain_confs: HashMap<Chain, u64> = HashMap::new();
     chain_confs.insert(Chain::Eth, 3);
@@ -348,6 +579,91 @@ async fn process_leased_payout(
         return;
     }
 
+    // Defense-in-Depth Check #2: local payout_id deduplication (prevents replay / double-spend if gateway DB restores or requeues)
+    if let Some(prev_state) = ledger.previously_seen(&payout.id).cloned() {
+        match prev_state {
+            SeenPayoutState::Broadcasted(prev_tx) => {
+                warn!(
+                    payout_id = %payout.id,
+                    tx_hash = %prev_tx,
+                    "CRITICAL: refusing to re-sign already-broadcasted payout_id; re-reporting stored tx_hash to gateway"
+                );
+                let _ =
+                    report_broadcasted(http, cfg, &payout.id, lease_token, &prev_tx, None).await;
+            }
+            SeenPayoutState::Uncertain(prev_tx) => {
+                let msg = format!(
+                    "refusing to re-sign payout_id={} with uncertain prior broadcast (manual verification required)",
+                    payout.id
+                );
+                error!(payout_id = %payout.id, tx_hash = ?prev_tx, %msg);
+                let _ = report_broadcast_uncertain(
+                    http,
+                    cfg,
+                    &payout.id,
+                    lease_token,
+                    prev_tx.as_deref(),
+                    &msg,
+                )
+                .await;
+            }
+            SeenPayoutState::Reserved => {
+                let msg = format!(
+                    "refusing to re-sign previously attempted payout_id={} without confirmed on-chain status (manual verification required)",
+                    payout.id
+                );
+                error!(payout_id = %payout.id, %msg);
+                let _ = report_broadcast_uncertain(http, cfg, &payout.id, lease_token, None, &msg)
+                    .await;
+            }
+        }
+        return;
+    }
+
+    // Reject whitespace-padded asset symbols so policy/ledger keys can never desync
+    if payout.asset != payout.asset.trim() || payout.asset.is_empty() {
+        let msg = format!(
+            "signer rejected non-canonical payout asset symbol: {:?}",
+            payout.asset
+        );
+        error!(payout_id = %payout.id, %msg, "CRITICAL: refusing spoofed payout from gateway");
+        let _ = report_failed(http, cfg, &payout.id, lease_token, &msg, false).await;
+        return;
+    }
+    let canon_asset = payout.asset.to_ascii_uppercase();
+
+    // Defense-in-Depth Check #3: verify (chain, asset, contract, decimals) strictly against local signer asset registry
+    // so a compromised gateway cannot spoof asset="UNKNOWN", inflate decimals, or swap token contracts!
+    let (expected_contract, expected_decimals) = match cfg.resolve_local_asset(payout.chain, &canon_asset) {
+        Ok(spec) => spec,
+        Err(e) => {
+            let msg = format!("signer local asset registry rejected payout: {e}");
+            error!(payout_id = %payout.id, %msg, "refusing to sign payout");
+            let _ = report_failed(http, cfg, &payout.id, lease_token, &msg, false).await;
+            return;
+        }
+    };
+    let contract_matches = match (&expected_contract, &payout.contract) {
+        (None, None) => true,
+        (Some(exp), Some(got)) => {
+            if payout.chain.is_evm() {
+                exp.trim().eq_ignore_ascii_case(got.trim())
+            } else {
+                exp.trim() == got.trim()
+            }
+        }
+        _ => false,
+    };
+    if !contract_matches || payout.decimals != expected_decimals {
+        let msg = format!(
+            "signer asset/contract/decimals mismatch for {}:{}: expected contract={expected_contract:?} decimals={expected_decimals}, gateway sent contract={:?} decimals={}",
+            payout.chain, payout.asset, payout.contract, payout.decimals
+        );
+        error!(payout_id = %payout.id, %msg, "CRITICAL: refusing spoofed payout from gateway");
+        let _ = report_failed(http, cfg, &payout.id, lease_token, &msg, false).await;
+        return;
+    }
+
     let amount_atomic = match AtomicAmount::parse_atomic_str(&payout.amount_atomic) {
         Ok(a) => a,
         Err(e) => {
@@ -357,18 +673,22 @@ async fn process_leased_payout(
         }
     };
 
-    // Defense-in-Depth Check #2: independent local PayoutPolicy verification (protects against compromised public gateway!)
+    // Defense-in-Depth Check #4: independent local PayoutPolicy verification enforcing BOTH chain-scoped
+    // and asset-wide 24h caps with fail-closed explicit caps (unless `allow_uncapped_assets = true`).
     let now = Utc::now().timestamp();
-    let local_daily_spent = ledger.prune_and_sum(payout.chain, &payout.asset, now);
-    if let Err(violation) = evaluate_payout_policy(
+    let (local_chain_spent, local_asset_spent) =
+        ledger.prune_and_sum_both_decimal(payout.chain, &canon_asset, now);
+    if let Err(violation) = crate::domain::evaluate_payout_policy_dual_decimal(
         &cfg.policy,
         payout.chain,
-        &payout.asset,
-        payout.decimals,
+        &canon_asset,
+        expected_decimals,
         payout.kind,
         &payout.to_address,
         amount_atomic,
-        local_daily_spent,
+        local_chain_spent,
+        local_asset_spent,
+        !cfg.allow_uncapped_assets,
     ) {
         let msg = format!("signer local policy rejected payout: {violation}");
         error!(payout_id = %payout.id, %msg, "refusing to sign payout");
@@ -379,12 +699,36 @@ async fn process_leased_payout(
     let intent = TransferIntent {
         chain: payout.chain,
         network: payout.network,
-        asset: payout.asset.clone(),
-        contract: payout.contract.clone(),
-        decimals: payout.decimals,
+        asset: canon_asset.clone(),
+        contract: expected_contract,
+        decimals: expected_decimals,
         to_address: payout.to_address.clone(),
         amount_atomic,
     };
+
+    // Durably reserve spend & payout_id on disk BEFORE signing/broadcasting (skipped in dry_run)
+    if !dry_run
+        && let Err(e) = ledger.reserve_before_broadcast(
+            now,
+            &payout.id,
+            payout.chain,
+            canon_asset.clone(),
+            expected_decimals,
+            amount_atomic,
+        )
+    {
+        error!(payout_id = %payout.id, error = %e, "CRITICAL: failed to persist pre-broadcast spend journal; refusing to sign");
+        let _ = report_failed(
+            http,
+            cfg,
+            &payout.id,
+            lease_token,
+            &format!("signer local spend ledger I/O failure: {e}"),
+            true,
+        )
+        .await;
+        return;
+    }
 
     info!(
         payout_id = %payout.id,
@@ -397,11 +741,25 @@ async fn process_leased_payout(
         "signing leased payout"
     );
 
+    let evm_bounds = EvmFeeBounds {
+        max_fee_per_gas_wei: u128::from(cfg.evm_max_fee_gwei.max(1)).saturating_mul(1_000_000_000),
+        max_priority_fee_per_gas_wei: u128::from(cfg.evm_max_priority_fee_gwei.max(1))
+            .saturating_mul(1_000_000_000),
+        max_gas_limit: cfg.evm_max_gas_limit.max(21_000),
+    };
+
     let sign_res: Result<SignedTxReceipt, SignerError> = if payout.chain.is_evm() {
         match &keys.evm {
             Some(k) => {
-                sign_and_broadcast_evm(http, cfg.rpc.urls_for(payout.chain), &intent, k, dry_run)
-                    .await
+                sign_and_broadcast_evm_with_bounds(
+                    http,
+                    cfg.rpc.urls_for(payout.chain),
+                    &intent,
+                    k,
+                    dry_run,
+                    evm_bounds,
+                )
+                .await
             }
             None => Err(SignerError::Permanent(
                 "missing RIVO_SIGNER_EVM_KEY for EVM payout".into(),
@@ -461,7 +819,14 @@ async fn process_leased_payout(
             .await;
         }
         Ok(receipt) => {
-            ledger.record(now, payout.chain, payout.asset.clone(), amount_atomic);
+            ledger.record_tx_hash(
+                now,
+                &payout.id,
+                &receipt.tx_hash,
+                payout.chain,
+                canon_asset.clone(),
+                expected_decimals,
+            );
             info!(
                 payout_id = %payout.id,
                 tx_hash = %receipt.tx_hash,
@@ -509,31 +874,84 @@ async fn process_leased_payout(
         }
         Err(err) => {
             if let Some(uncertain_hash) = err.uncertain_tx_hash() {
-                // Pessimistically record uncertain broadcast in local spend ledger so daily cap cannot be exceeded if tx lands
-                ledger.record(now, payout.chain, payout.asset.clone(), amount_atomic);
+                ledger.record_uncertain_tx_hash(
+                    now,
+                    &payout.id,
+                    uncertain_hash,
+                    payout.chain,
+                    canon_asset.clone(),
+                    expected_decimals,
+                );
+                let err_str = err.to_string();
                 error!(
                     payout_id = %payout.id,
                     tx_hash = %uncertain_hash,
-                    error = %err,
-                    "CRITICAL: broadcast outcome uncertain; NOT retrying to prevent double-spend"
+                    error = %err_str,
+                    "CRITICAL: broadcast outcome uncertain; marking broadcast_uncertain (NOT failed) to prevent double-spend"
                 );
+                let mut reported = false;
+                for attempt in 0..5u32 {
+                    match report_broadcast_uncertain(
+                        http,
+                        cfg,
+                        &payout.id,
+                        lease_token,
+                        Some(uncertain_hash),
+                        &err_str,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            reported = true;
+                            break;
+                        }
+                        Err(e) => {
+                            let delay = 1u64 << attempt;
+                            warn!(
+                                payout_id = %payout.id,
+                                tx_hash = %uncertain_hash,
+                                attempt = attempt + 1,
+                                delay_secs = delay,
+                                error = %e,
+                                "failed reporting broadcast_uncertain to gateway; retrying"
+                            );
+                            tokio::time::sleep(Duration::from_secs(delay)).await;
+                        }
+                    }
+                }
+                if !reported {
+                    error!(
+                        payout_id = %payout.id,
+                        tx_hash = %uncertain_hash,
+                        "CRITICAL: failed reporting broadcast_uncertain after 5 retries; local spend ledger keeps payout_id locked"
+                    );
+                }
             } else {
+                if !dry_run {
+                    ledger.abort_pre_broadcast(
+                        now,
+                        &payout.id,
+                        payout.chain,
+                        canon_asset.clone(),
+                        expected_decimals,
+                    );
+                }
                 warn!(
                     payout_id = %payout.id,
                     retryable = err.is_transient(),
                     error = %err,
                     "payout signing/broadcast failed"
                 );
+                let _ = report_failed(
+                    http,
+                    cfg,
+                    &payout.id,
+                    lease_token,
+                    &err.to_string(),
+                    err.is_transient(),
+                )
+                .await;
             }
-            let _ = report_failed(
-                http,
-                cfg,
-                &payout.id,
-                lease_token,
-                &err.to_string(),
-                err.is_transient(),
-            )
-            .await;
         }
     }
 }
@@ -572,12 +990,44 @@ async fn poll_broadcasted_confirmations(
         }
 
         let check: Result<TxConfirmation, SignerError> = if p.chain.is_evm() {
-            let req_confs = chain_confs.get(&p.chain).copied().unwrap_or(3);
-            check_evm_tx_confirmation(http, urls, tx_hash, req_confs).await
+            let Some(expected_id) = p.chain.evm_chain_id(cfg.network) else {
+                continue;
+            };
+            match crate::tx_signer::evm::verify_evm_rpc_urls_chain_id(
+                http,
+                urls,
+                expected_id,
+                p.chain,
+                cfg.network,
+            )
+            .await
+            {
+                Ok(v_urls) => {
+                    let req_confs = chain_confs.get(&p.chain).copied().unwrap_or(3);
+                    check_evm_tx_confirmation(http, &v_urls, tx_hash, req_confs).await
+                }
+                Err(e) => Err(e),
+            }
         } else if p.chain == Chain::Tron {
-            check_tron_tx_confirmation(http, urls, &cfg.rpc.tron_api_key, tx_hash).await
+            match crate::tx_signer::tron::verify_tron_api_urls_network(
+                http,
+                urls,
+                &cfg.rpc.tron_api_key,
+                cfg.network,
+            )
+            .await
+            {
+                Ok(v_urls) => {
+                    check_tron_tx_confirmation(http, &v_urls, &cfg.rpc.tron_api_key, tx_hash).await
+                }
+                Err(e) => Err(e),
+            }
         } else if p.chain == Chain::Sol {
-            check_sol_tx_confirmation(http, urls, tx_hash).await
+            match crate::tx_signer::sol::verify_sol_rpc_urls_network(http, urls, cfg.network).await
+            {
+                Ok(v_urls) => check_sol_tx_confirmation(http, &v_urls, tx_hash).await,
+                Err(e) => Err(e),
+            }
         } else {
             continue;
         };
@@ -624,6 +1074,35 @@ async fn report_broadcasted(
             "lease_token": lease_token,
             "tx_hash": tx_hash,
             "fee_atomic": fee_atomic.map(|f| f.to_string()),
+        }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    Ok(())
+}
+
+async fn report_broadcast_uncertain(
+    http: &Client,
+    cfg: &SignerAppConfig,
+    id: &str,
+    lease_token: &str,
+    tx_hash: Option<&str>,
+    error_message: &str,
+) -> Result<(), String> {
+    let url = format!(
+        "{}/v1/signer/payouts/{id}/uncertain",
+        cfg.gateway_url.trim_end_matches('/')
+    );
+    let resp = http
+        .post(&url)
+        .header("X-Signer-Key", &cfg.signer_key)
+        .json(&json!({
+            "lease_token": lease_token,
+            "tx_hash": tx_hash,
+            "error_message": error_message,
         }))
         .send()
         .await
@@ -717,4 +1196,129 @@ async fn report_release(
         return Err(format!("HTTP {}", resp.status()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SignerAssetConfig;
+    use crate::domain::PayoutPolicy;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    #[test]
+    fn signer_local_asset_registry_rejects_unregistered_and_verifies_canonical_specs() {
+        let raw = include_str!("../config.signer.example.toml");
+        let mut cfg: SignerAppConfig = toml::from_str(raw).unwrap();
+        cfg.assets.push(SignerAssetConfig {
+            chain: Chain::Eth,
+            symbol: "USDT".into(),
+            contract: Some("0xdAC17F958D2ee523a2206206994597C13D831ec7".into()),
+            decimals: 6,
+        });
+
+        // Native coin matches automatically with contract=None and canonical decimals
+        let (c, d) = cfg.resolve_local_asset(Chain::Eth, "ETH").unwrap();
+        assert!(c.is_none());
+        assert_eq!(d, 18);
+        // Valid registered token returns local authoritative contract & decimals
+        let (c, d) = cfg.resolve_local_asset(Chain::Eth, "USDT").unwrap();
+        assert_eq!(
+            c.as_deref(),
+            Some("0xdAC17F958D2ee523a2206206994597C13D831ec7")
+        );
+        assert_eq!(d, 6);
+        // Unregistered symbol (e.g. compromised gateway labeling USDT as "FAKE") is rejected
+        assert!(cfg.resolve_local_asset(Chain::Eth, "FAKE").is_err());
+        // Unregistered chain for USDT is also rejected
+        assert!(cfg.resolve_local_asset(Chain::Bsc, "USDT").is_err());
+    }
+
+    #[test]
+    fn local_spend_ledger_persists_dedup_cross_chain_cap_abort_and_fails_closed_on_corruption() {
+        let tmp =
+            std::env::temp_dir().join(format!("rivo_ledger_test_{}.jsonl", uuid::Uuid::new_v4()));
+        let path_str = tmp.to_string_lossy().to_string();
+        let now = Utc::now().timestamp();
+
+        let mut policy = PayoutPolicy::default();
+        policy.max_daily_amount.insert("USDT".into(), "100".into());
+
+        // 1. Reserve 60 USDT on ETH (6 dec) + 30 USDT on BSC (18 dec) -> total 90 USDT cross-chain
+        let mut ledger = LocalSpendLedger::load(Some(&path_str)).unwrap();
+        ledger
+            .reserve_before_broadcast(
+                now,
+                "pay_1",
+                Chain::Eth,
+                "USDT".into(),
+                6,
+                AtomicAmount(60_000_000),
+            )
+            .unwrap();
+        ledger.record_tx_hash(now, "pay_1", "0xaaa", Chain::Eth, "USDT".into(), 6);
+        ledger
+            .reserve_before_broadcast(
+                now,
+                "pay_2",
+                Chain::Bsc,
+                "USDT".into(),
+                18,
+                AtomicAmount(30_000_000_000_000_000_000),
+            )
+            .unwrap();
+        // Transient pre-broadcast abort rolls back pay_3 cleanly
+        ledger
+            .reserve_before_broadcast(
+                now,
+                "pay_3",
+                Chain::Eth,
+                "USDT".into(),
+                6,
+                AtomicAmount(50_000_000),
+            )
+            .unwrap();
+        ledger.abort_pre_broadcast(now, "pay_3", Chain::Eth, "USDT".into(), 6);
+
+        // Uncertain broadcast MUST reload as Uncertain (never Broadcasted!)
+        ledger
+            .reserve_before_broadcast(
+                now,
+                "pay_4",
+                Chain::Eth,
+                "USDT".into(),
+                6,
+                AtomicAmount(10_000_000),
+            )
+            .unwrap();
+        ledger.record_uncertain_tx_hash(now, "pay_4", "0xuncertain", Chain::Eth, "USDT".into(), 6);
+
+        // Reload from disk to simulate signer process restart
+        let mut reloaded = LocalSpendLedger::load(Some(&path_str)).unwrap();
+        assert_eq!(
+            reloaded.previously_seen("pay_1"),
+            Some(&SeenPayoutState::Broadcasted("0xaaa".into()))
+        );
+        assert_eq!(
+            reloaded.previously_seen("pay_2"),
+            Some(&SeenPayoutState::Reserved)
+        );
+        assert_eq!(reloaded.previously_seen("pay_3"), None);
+        assert_eq!(
+            reloaded.previously_seen("pay_4"),
+            Some(&SeenPayoutState::Uncertain(Some("0xuncertain".into())))
+        );
+        let (chain_spent, asset_spent) =
+            reloaded.prune_and_sum_both_decimal(Chain::Tron, "USDT", now);
+        assert_eq!(chain_spent, Decimal::ZERO);
+        assert_eq!(asset_spent, Decimal::from_str("100").unwrap());
+        let (eth_spent, _) = reloaded.prune_and_sum_both_decimal(Chain::Eth, "USDT", now);
+        assert_eq!(eth_spent, Decimal::from_str("70").unwrap());
+
+        // Corrupted JSONL line must fail closed instead of resetting 24h spend to 0
+        std::fs::write(&tmp, "{not-valid-json}\n").unwrap();
+        assert!(LocalSpendLedger::load(Some(&path_str)).is_err());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

@@ -366,6 +366,7 @@ fn bench_domain_and_signing(c: &mut Criterion) {
         resolved_at: None,
         resolved_note: None,
         refund_tx_hash: None,
+        cancelled_at: None,
         expires_at: 2_000,
         watch_until: 88_400,
         created_at: 1_000,
@@ -522,7 +523,8 @@ fn bench_domain_and_signing(c: &mut Criterion) {
     tc.extend_from_slice(&pb_bytes(1, &from21));
     tc.extend_from_slice(&pb_bytes(2, &to21));
     tc.extend_from_slice(&pb_varint_field(3, 5_000_000));
-    let any = pb_bytes(2, &tc);
+    let mut any = pb_bytes(1, b"type.googleapis.com/protocol.TransferContract");
+    any.extend_from_slice(&pb_bytes(2, &tc));
     let mut contract = pb_varint_field(1, 1);
     contract.extend_from_slice(&pb_bytes(2, &any));
     let mut raw_pb = pb_bytes(11, &contract);

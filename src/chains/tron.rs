@@ -9,23 +9,68 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::RwLock;
 use tracing::warn;
 
 const TRC20_TRANSFER_TOPIC_HEX: &str =
     "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const MAX_TRON_TREASURY_PAGES: usize = 5;
 const MAX_TRON_DERIVED_PAGES: usize = 2;
+pub(crate) const TRON_MAINNET_GENESIS_BLOCK_ID: &str =
+    "00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc";
 
 pub struct TronAdapter {
     network: Network,
     cfg: TronChainConfig,
     http: Client,
+    verified_urls: Arc<RwLock<HashSet<String>>>,
 }
 
 impl TronAdapter {
     pub fn new(network: Network, cfg: TronChainConfig, http: Client) -> Self {
-        Self { network, cfg, http }
+        Self {
+            network,
+            cfg,
+            http,
+            verified_urls: Arc::new(RwLock::new(HashSet::new())),
+        }
+    }
+
+    async fn verify_endpoint_network(&self, base: &str) -> Result<(), String> {
+        if self.verified_urls.read().await.contains(base) {
+            return Ok(());
+        }
+        let url = format!("{}/wallet/getblockbynum", base.trim_end_matches('/'));
+        let mut req = self.http.post(&url).json(&json!({ "num": 0 }));
+        if !self.cfg.api_key.is_empty() {
+            req = req.header("TRON-PRO-API-KEY", &self.cfg.api_key);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let block_id = val
+            .get("blockID")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "TRON getblockbynum(0) missing blockID".to_string())?
+            .to_ascii_lowercase();
+        let ok = match self.network {
+            Network::Mainnet => block_id == TRON_MAINNET_GENESIS_BLOCK_ID,
+            Network::Testnet => !block_id.is_empty() && block_id != TRON_MAINNET_GENESIS_BLOCK_ID,
+        };
+        if !ok {
+            return Err(format!(
+                "TRON API genesis blockID mismatch for network {}: got {block_id}",
+                self.network
+            ));
+        }
+        self.verified_urls.write().await.insert(base.to_string());
+        Ok(())
     }
 
     async fn get_json(&self, path: &str) -> Result<Value, ChainError> {
@@ -39,6 +84,13 @@ impl TronAdapter {
     ) -> Result<Value, ChainError> {
         let mut last_err = String::new();
         for (i, base) in self.cfg.api_urls.iter().enumerate() {
+            if let Err(e) = self.verify_endpoint_network(base).await {
+                last_err = e;
+                if i + 1 < self.cfg.api_urls.len() {
+                    warn!(chain = "tron", url = base, error = %last_err, "tron api network check failed, failing over");
+                }
+                continue;
+            }
             let url = format!("{}{}", base.trim_end_matches('/'), path);
             let mut req = self.http.get(&url);
             if !query.is_empty() {
@@ -69,6 +121,13 @@ impl TronAdapter {
     async fn post_json(&self, path: &str, body: Value) -> Result<Value, ChainError> {
         let mut last_err = String::new();
         for (i, base) in self.cfg.api_urls.iter().enumerate() {
+            if let Err(e) = self.verify_endpoint_network(base).await {
+                last_err = e;
+                if i + 1 < self.cfg.api_urls.len() {
+                    warn!(chain = "tron", url = base, error = %last_err, "tron post api network check failed, failing over");
+                }
+                continue;
+            }
             let url = format!("{}{}", base.trim_end_matches('/'), path);
             let mut req = self.http.post(&url).json(&body);
             if !self.cfg.api_key.is_empty() {
@@ -169,11 +228,7 @@ impl TronAdapter {
             let parsed: NativeTxResp = serde_json::from_value(raw)
                 .map_err(|e| ChainError::Transient(format!("parse tron native txs: {e}")))?;
             let page_len = parsed.data.len();
-            let oldest_ts = parsed
-                .data
-                .last()
-                .and_then(|t| t.raw_data.as_ref())
-                .and_then(|r| r.timestamp);
+            let oldest_ts = parsed.data.last().map(|t| t.block_timestamp);
             out.extend(parsed.data);
 
             let next_fp = parsed
@@ -214,8 +269,18 @@ struct Trc20Resp {
 }
 
 #[derive(Clone, Deserialize)]
+struct Trc20TokenInfo {
+    #[serde(default)]
+    address: String,
+}
+
+#[derive(Clone, Deserialize)]
 struct Trc20Tx {
     transaction_id: String,
+    #[serde(rename = "type", default)]
+    tx_type: Option<String>,
+    #[serde(default)]
+    token_info: Option<Trc20TokenInfo>,
     to: String,
     value: String,
     #[serde(default)]
@@ -237,6 +302,8 @@ struct TronNativeTx {
     #[serde(rename = "blockNumber")]
     block_number: Option<i64>,
     #[serde(default)]
+    block_timestamp: i64,
+    #[serde(default)]
     ret: Vec<TronRet>,
     raw_data: Option<TronRawData>,
 }
@@ -249,8 +316,6 @@ struct TronRet {
 
 #[derive(Clone, Deserialize)]
 struct TronRawData {
-    #[serde(default)]
-    timestamp: Option<i64>,
     #[serde(default)]
     contract: Vec<TronContract>,
 }
@@ -315,11 +380,12 @@ fn parse_tron_tx_info_trc20_logs(
         )));
     };
 
-    if let Some(receipt_res) = info.pointer("/receipt/result").and_then(Value::as_str)
-        && receipt_res != "SUCCESS"
-    {
+    // Strictly require receipt.result == "SUCCESS" (reject missing or non-SUCCESS receipts)
+    let receipt_res = info.pointer("/receipt/result").and_then(Value::as_str);
+    if receipt_res != Some("SUCCESS") {
         return Err(ChainError::Permanent(format!(
-            "TRON smart contract execution failed (receipt.result={receipt_res})"
+            "TRON smart contract execution did not succeed (receipt.result={})",
+            receipt_res.unwrap_or("missing")
         )));
     }
 
@@ -360,7 +426,7 @@ fn parse_tron_tx_info_trc20_logs(
         let Some(topics) = log.get("topics").and_then(Value::as_array) else {
             continue;
         };
-        if topics.len() < 3 {
+        if topics.len() != 3 {
             continue;
         }
         let topic0 = topics[0]
@@ -380,7 +446,11 @@ fn parse_tron_tx_info_trc20_logs(
             .trim_start_matches("0x")
             .trim_start_matches("0X")
             .to_ascii_lowercase();
-        if topic_to.len() < 40 || topic_to[topic_to.len() - 40..] != recipient_20 {
+        if !topic_to.is_ascii()
+            || topic_to.len() != 64
+            || !topic_to.starts_with("000000000000000000000000")
+            || topic_to[24..] != *recipient_20
+        {
             continue;
         }
         let data_hex = log.get("data").and_then(Value::as_str).unwrap_or_default();
@@ -391,13 +461,14 @@ fn parse_tron_tx_info_trc20_logs(
         // Index by match ordinal (0, 1, ...) so the primary Transfer matches `check_invoices` (output_index = 0) even when routers emit earlier logs
         let output_index = matched.len() as i64;
         matched.push(ObservedTransfer {
-            tx_hash: tx_hash.to_string(),
+            tx_hash: tx_hash.to_ascii_lowercase(),
             output_index,
             amount: AtomicAmount(amount),
             block_height: blk_num.map(|b| b as i64),
             block_hash: None,
             confirmations: confs,
             is_confirmed,
+            stealth_key: None,
         });
     }
     Ok(matched)
@@ -587,56 +658,108 @@ impl ChainAdapter for TronAdapter {
                 }
 
                 let (confirmed_data, unconfirmed_data) = &trc20_cache[&cache_key];
-                let mut seen = HashMap::<String, ObservedTransfer>::new();
+                let mut seen = HashMap::<(String, i64), ObservedTransfer>::new();
+                let mut confirmed_tx_counts = HashMap::<String, i64>::new();
                 for tx in confirmed_data {
+                    // CRITICAL: TronGrid `/transactions/trc20` returns BOTH "Transfer" AND "Approval" events!
+                    // Fail-closed: require explicit "Transfer" AND non-empty token_info.address == contract.
+                    if tx.tx_type.as_deref() != Some("Transfer") {
+                        continue;
+                    }
+                    if tx
+                        .token_info
+                        .as_ref()
+                        .is_none_or(|ti| ti.address != *contract)
+                    {
+                        continue;
+                    }
                     if tx.to != inv.watch_address || tx.block_timestamp < min_ts_ms {
                         continue;
                     }
-                    if let Ok(amt) = tx.value.parse::<u128>()
-                        && amt > 0
-                        && (inv.address_mode != AddressMode::TreasuryAmount
-                            || amt == inv.expected_atomic.0)
-                    {
-                        seen.insert(
-                            tx.transaction_id.clone(),
-                            ObservedTransfer {
-                                tx_hash: tx.transaction_id.clone(),
-                                output_index: 0,
-                                amount: AtomicAmount(amt),
-                                block_height: Some(solid_tip as i64),
-                                block_hash: None,
-                                confirmations: inv.required_confirmations,
-                                is_confirmed: true,
-                            },
-                        );
+                    let Ok(amt) = tx.value.parse::<u128>() else {
+                        continue;
+                    };
+                    if amt == 0 {
+                        continue;
                     }
-                }
-
-                for tx in unconfirmed_data {
-                    if tx.to != inv.watch_address
-                        || tx.block_timestamp < min_ts_ms
-                        || seen.contains_key(&tx.transaction_id)
+                    // Increment per-tx ordinal BEFORE filtering by `expected_atomic` so `check_invoices`
+                    // and `verify_tx_for_invoice` assign identical `output_index` values in multi-transfer txs.
+                    let canon_id = tx.transaction_id.to_ascii_lowercase();
+                    let ordinal = {
+                        let c = confirmed_tx_counts.entry(canon_id.clone()).or_insert(0);
+                        let idx = *c;
+                        *c += 1;
+                        idx
+                    };
+                    if inv.address_mode == AddressMode::TreasuryAmount
+                        && amt != inv.expected_atomic.0
                     {
                         continue;
                     }
-                    if let Ok(amt) = tx.value.parse::<u128>()
-                        && amt > 0
-                        && (inv.address_mode != AddressMode::TreasuryAmount
-                            || amt == inv.expected_atomic.0)
-                    {
-                        seen.insert(
-                            tx.transaction_id.clone(),
-                            ObservedTransfer {
-                                tx_hash: tx.transaction_id.clone(),
-                                output_index: 0,
-                                amount: AtomicAmount(amt),
-                                block_height: None,
-                                block_hash: None,
-                                confirmations: 1,
-                                is_confirmed: false,
-                            },
-                        );
+                    seen.insert(
+                        (canon_id.clone(), ordinal),
+                        ObservedTransfer {
+                            tx_hash: canon_id,
+                            output_index: ordinal,
+                            amount: AtomicAmount(amt),
+                            block_height: Some(solid_tip as i64),
+                            block_hash: None,
+                            confirmations: inv.required_confirmations,
+                            is_confirmed: true,
+                            stealth_key: None,
+                        },
+                    );
+                }
+
+                let mut unconfirmed_tx_counts = HashMap::<String, i64>::new();
+                for tx in unconfirmed_data {
+                    if tx.tx_type.as_deref() != Some("Transfer") {
+                        continue;
                     }
+                    if tx
+                        .token_info
+                        .as_ref()
+                        .is_none_or(|ti| ti.address != *contract)
+                    {
+                        continue;
+                    }
+                    let canon_id = tx.transaction_id.to_ascii_lowercase();
+                    if tx.to != inv.watch_address
+                        || tx.block_timestamp < min_ts_ms
+                        || confirmed_tx_counts.contains_key(&canon_id)
+                    {
+                        continue;
+                    }
+                    let Ok(amt) = tx.value.parse::<u128>() else {
+                        continue;
+                    };
+                    if amt == 0 {
+                        continue;
+                    }
+                    let ordinal = {
+                        let c = unconfirmed_tx_counts.entry(canon_id.clone()).or_insert(0);
+                        let idx = *c;
+                        *c += 1;
+                        idx
+                    };
+                    if inv.address_mode == AddressMode::TreasuryAmount
+                        && amt != inv.expected_atomic.0
+                    {
+                        continue;
+                    }
+                    seen.insert(
+                        (canon_id.clone(), ordinal),
+                        ObservedTransfer {
+                            tx_hash: canon_id,
+                            output_index: ordinal,
+                            amount: AtomicAmount(amt),
+                            block_height: None,
+                            block_hash: None,
+                            confirmations: 1,
+                            is_confirmed: false,
+                            stealth_key: None,
+                        },
+                    );
                 }
 
                 if !seen.is_empty() {
@@ -660,8 +783,9 @@ impl ChainAdapter for TronAdapter {
                     let Some(ref raw_data) = tx.raw_data else {
                         continue;
                     };
+                    // Use consensus `block_timestamp` (never client-controlled `raw_data.timestamp`)
                     if inv.address_mode == AddressMode::TreasuryAmount
-                        && raw_data.timestamp.unwrap_or(0) < min_ts_ms
+                        && tx.block_timestamp < min_ts_ms
                     {
                         continue;
                     }
@@ -686,20 +810,23 @@ impl ChainAdapter for TronAdapter {
                         {
                             continue;
                         }
-                        let blk = tx.block_number.unwrap_or(solid_tip as i64);
-                        let confs = if solid_tip >= blk as u64 {
-                            inv.required_confirmations
-                        } else {
-                            1
+                        // Missing block_number means unmined/unconfirmed (never default to solid_tip!)
+                        let (confs, is_confirmed) = match tx.block_number {
+                            Some(blk) if blk >= 0 && solid_tip >= blk as u64 => {
+                                (inv.required_confirmations, true)
+                            }
+                            Some(_) => (1, false),
+                            None => (0, false),
                         };
                         list.push(ObservedTransfer {
-                            tx_hash: tx.tx_id.clone(),
+                            tx_hash: tx.tx_id.to_ascii_lowercase(),
                             output_index: idx as i64,
                             amount: AtomicAmount(amt),
                             block_height: tx.block_number,
                             block_hash: None,
                             confirmations: confs,
-                            is_confirmed: confs >= inv.required_confirmations,
+                            is_confirmed,
+                            stealth_key: None,
                         });
                     }
                 }
@@ -721,18 +848,19 @@ impl ChainAdapter for TronAdapter {
         let clean_hash = trimmed_hash
             .strip_prefix("0x")
             .or_else(|| trimmed_hash.strip_prefix("0X"))
-            .unwrap_or(trimmed_hash);
+            .unwrap_or(trimmed_hash)
+            .to_ascii_lowercase();
         let solid_tip = self.solidified_block_height().await?;
 
         // Direct tx_hash lookup via FullNode APIs (works regardless of how many newer txs hit a shared treasury address)
         let tx_raw = self
-            .post_json("/wallet/gettransactionbyid", json!({ "value": clean_hash }))
+            .post_json("/wallet/gettransactionbyid", json!({ "value": &clean_hash }))
             .await?;
-        if tx_raw.get("txID").and_then(Value::as_str).is_none() {
-            return Err(ChainError::Permanent(
-                "TRON transaction not found on node".into(),
-            ));
-        }
+        let canonical_tx_id = tx_raw
+            .get("txID")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ChainError::Permanent("TRON transaction not found on node".into()))?
+            .to_ascii_lowercase();
         let tx: TronNativeTx = serde_json::from_value(tx_raw)
             .map_err(|e| ChainError::Transient(format!("parse tron gettransactionbyid: {e}")))?;
         let tx_ok = tx
@@ -749,7 +877,7 @@ impl ChainAdapter for TronAdapter {
         let info_raw = self
             .post_json(
                 "/wallet/gettransactioninfobyid",
-                json!({ "value": clean_hash }),
+                json!({ "value": &canonical_tx_id }),
             )
             .await?;
         let blk_num = info_raw.get("blockNumber").and_then(Value::as_u64);
@@ -758,16 +886,31 @@ impl ChainAdapter for TronAdapter {
                 "TRON transaction is not yet mined/indexed (missing blockNumber)".into(),
             ));
         }
+        if invoice.address_mode == AddressMode::TreasuryAmount {
+            let min_ts_ms = invoice.created_at.saturating_sub(5) * 1000;
+            let blk_ts = info_raw
+                .get("blockTimeStamp")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if blk_ts < min_ts_ms {
+                return Err(ChainError::Permanent(
+                    "TRON transaction predates this treasury_amount invoice".into(),
+                ));
+            }
+        }
 
         if let Some(contract) = &invoice.contract {
-            let matched = parse_tron_tx_info_trc20_logs(
+            let mut matched = parse_tron_tx_info_trc20_logs(
                 &info_raw,
-                clean_hash,
+                &canonical_tx_id,
                 contract,
                 &invoice.deposit_address,
                 solid_tip,
                 invoice.required_confirmations,
             )?;
+            if invoice.address_mode == AddressMode::TreasuryAmount {
+                matched.retain(|m| m.amount == invoice.expected_atomic);
+            }
             if !matched.is_empty() {
                 return Ok(matched);
             }
@@ -789,15 +932,18 @@ impl ChainAdapter for TronAdapter {
                         .is_some_and(|to| tron_address_matches(to, &invoice.deposit_address))
                     && let Some(amt) = val.amount
                     && amt > 0
+                    && (invoice.address_mode != AddressMode::TreasuryAmount
+                        || amt == invoice.expected_atomic.0)
                 {
                     matched.push(ObservedTransfer {
-                        tx_hash: clean_hash.to_string(),
+                        tx_hash: canonical_tx_id.clone(),
                         output_index: idx as i64,
                         amount: AtomicAmount(amt),
                         block_height: Some(blk as i64),
                         block_hash: None,
                         confirmations: confs,
                         is_confirmed,
+                        stealth_key: None,
                     });
                 }
             }
@@ -956,6 +1102,12 @@ mod tests {
                 }),
             )
             .route(
+                "/wallet/getblockbynum",
+                post(|| async {
+                    axum::Json(json!({ "blockID": TRON_MAINNET_GENESIS_BLOCK_ID }))
+                }),
+            )
+            .route(
                 "/walletsolidity/getnowblock",
                 get(|| async { axum::Json(json!({ "block_header": { "raw_data": { "number": 100u64 } } })) }),
             )
@@ -975,6 +1127,7 @@ mod tests {
                     axum::Json(json!({
                         "id": "old_tx_hash_999",
                         "blockNumber": 80u64,
+                        "blockTimeStamp": 1_700_000_050_000i64,
                         "receipt": { "result": "SUCCESS" },
                         "log": [{
                             "address": contract20,
@@ -1050,6 +1203,7 @@ mod tests {
             resolved_at: None,
             resolved_note: None,
             refund_tx_hash: None,
+            cancelled_at: None,
             created_at: 1_700_000_000,
             expires_at: 1_700_000_900,
             watch_until: 1_700_086_400,
@@ -1062,6 +1216,139 @@ mod tests {
         assert_eq!(verified.len(), 1);
         assert_eq!(verified[0].amount, AtomicAmount(10_000_000));
         assert!(verified[0].is_confirmed);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn trc20_watcher_rejects_approval_event_spoofing_and_accepts_transfer() {
+        let recipient = "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7";
+        let contract = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+
+        let app = axum::Router::new()
+            .route(
+                "/wallet/getblockbynum",
+                axum::routing::post(|| async {
+                    axum::Json(serde_json::json!({ "blockID": TRON_MAINNET_GENESIS_BLOCK_ID }))
+                }),
+            )
+            .route(
+                "/walletsolidity/getnowblock",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "block_header": { "raw_data": { "number": 60_000_000 } }
+                    }))
+                }),
+            )
+            .route(
+                "/wallet/getnowblock",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "block_header": { "raw_data": { "number": 60_000_020 } }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/accounts/{addr}/transactions/trc20",
+            axum::routing::get(move || async move {
+                axum::Json(serde_json::json!({
+                    "data": [
+                        {
+                            "transaction_id": "aaaa1111",
+                            "type": "Approval",
+                            "to": recipient,
+                            "value": "999999999",
+                            "block_timestamp": 1_700_000_100_000i64,
+                            "token_info": { "address": contract }
+                        },
+                        {
+                            "transaction_id": "bbbb2222",
+                            "type": "Transfer",
+                            "to": recipient,
+                            "value": "10000000",
+                            "block_timestamp": 1_700_000_200_000i64,
+                            "token_info": { "address": "TWrongContractAddress111111111111" }
+                        },
+                        {
+                            "transaction_id": "cccc3333",
+                            "type": "Transfer",
+                            "to": recipient,
+                            "value": "10000000",
+                            "block_timestamp": 1_700_000_300_000i64,
+                            "token_info": { "address": contract }
+                        }
+                    ],
+                    "meta": {}
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = TronAdapter::new(
+            Network::Mainnet,
+            TronChainConfig {
+                enabled: true,
+                api_urls: vec![format!("http://{addr}")],
+                api_key: String::new(),
+                confirmations: 19,
+                xpub: String::new(),
+                address_mode: AddressMode::Derived,
+                treasury_address: None,
+                treasury_max_fiat: None,
+                amount_suffix_step_atomic: None,
+                tokens: vec![],
+            },
+            Client::new(),
+        );
+
+        let inv = Invoice {
+            id: "inv_trc20_spoof".into(),
+            idempotency_key: None,
+            external_id: None,
+            network: Network::Mainnet,
+            chain: Chain::Tron,
+            asset: "USDT".into(),
+            contract: Some(contract.into()),
+            decimals: 6,
+            fiat_currency: Some("USD".into()),
+            fiat_amount: Some("10.00".into()),
+            locked_rate: Some("1".into()),
+            expected_atomic: AtomicAmount(10_000_000),
+            received_atomic: AtomicAmount::ZERO,
+            confirmed_atomic: AtomicAmount::ZERO,
+            required_confirmations: 19,
+            current_confirmations: 0,
+            deposit_address: recipient.into(),
+            watch_address: recipient.into(),
+            sol_mode: None,
+            address_mode: AddressMode::Derived,
+            derivation_index: Some(0),
+            payment_ref: None,
+            payment_uri: String::new(),
+            status: crate::domain::InvoiceStatus::Pending,
+            webhook_url: None,
+            return_url: None,
+            metadata: None,
+            resolved_at: None,
+            resolved_note: None,
+            refund_tx_hash: None,
+            cancelled_at: None,
+            created_at: 1_700_000_000,
+            expires_at: 1_700_000_900,
+            watch_until: 1_700_086_400,
+            updated_at: 1_700_000_000,
+        };
+
+        let observed = adapter.check_invoices(&[inv]).await.unwrap();
+        let list = observed.get("inv_trc20_spoof").expect("should have 1 valid transfer");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].tx_hash, "cccc3333");
+        assert_eq!(list[0].amount, AtomicAmount(10_000_000));
 
         server.abort();
     }

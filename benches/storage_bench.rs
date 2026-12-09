@@ -41,6 +41,7 @@ fn sample_invoice(seq: u64) -> Invoice {
         resolved_at: None,
         resolved_note: None,
         refund_tx_hash: None,
+        cancelled_at: None,
         expires_at: 2_000_000_000,
         watch_until: 2_000_086_400,
         created_at: 1_760_000_000 + (seq as i64),
@@ -134,7 +135,7 @@ fn bench_storage_sqlite_wal(c: &mut Criterion) {
             let seq = lookup_seq.fetch_add(1, Ordering::Relaxed) % 10_000;
             let key = format!("idem_{seq:08}");
             let found = storage
-                .find_invoice_by_idempotency(black_box(&key))
+                .find_invoice_by_idempotency(Network::Testnet, black_box(&key))
                 .await
                 .expect("find idem");
             debug_assert!(found.is_some());
@@ -173,6 +174,7 @@ fn bench_storage_sqlite_wal(c: &mut Criterion) {
                 block_hash: Some(format!("0xblk_{inv_seq:016x}")),
                 confirmations: 6,
                 is_confirmed: true,
+                stealth_key: None,
             };
 
             let (updated, event) = storage

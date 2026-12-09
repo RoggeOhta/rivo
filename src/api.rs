@@ -27,20 +27,39 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, broadcast};
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
+
+fn checkout_select_lock(session_id: &str) -> &'static Mutex<()> {
+    static STRIPES: OnceLock<[Mutex<()>; 64]> = OnceLock::new();
+    let stripes = STRIPES.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    session_id.hash(&mut h);
+    &stripes[(h.finish() as usize) % stripes.len()]
+}
+
+fn reject_reserved_metadata(meta: &Option<serde_json::Value>) -> Result<(), ApiError> {
+    if let Some(serde_json::Value::Object(map)) = meta
+        && map.keys().any(|k| k.starts_with('_'))
+    {
+        return Err(ApiError::bad_request(
+            "metadata keys beginning with '_' are reserved for internal gateway use",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -63,7 +82,11 @@ const HEALTH_CACHE_TTL: Duration = Duration::from_secs(10);
 pub fn build_router(state: AppState) -> Router {
     let sol_pool_route = Router::new()
         .route("/v1/admin/sol-pool", post(admin_import_sol_pool))
-        .layer(DefaultBodyLimit::max(2 * 1024 * 1024));
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            pre_auth_admin_middleware,
+        ));
 
     let api = Router::new()
         .route("/v1/health", get(public_health_handler))
@@ -126,6 +149,7 @@ pub fn build_router(state: AppState) -> Router {
     if let Some(cors) = build_cors_layer(&state.cfg.server.cors_allowed_origins) {
         router = router.layer(cors);
     }
+    router = router.layer(axum::middleware::from_fn(request_timeout_middleware));
 
     if state.cfg.server.headless {
         info!(
@@ -137,13 +161,17 @@ pub fn build_router(state: AppState) -> Router {
         if index_path.exists() {
             info!(static_dir = %static_path.display(), "serving static frontend assets");
             if !state.cfg.server.expose_admin_ui() {
+                // Stealth mode: serve checkout SPA ONLY for `/pay/{id}` and `/checkout/{id}`, plus `/assets/*`;
+                // reject `/`, `/index.html`, `/admin`, `/Admin`, and any other SPA fallback path with 404.
                 router = router
-                    .route("/", get(not_found_handler))
-                    .route("/admin", get(not_found_handler))
-                    .route("/admin/{*rest}", get(not_found_handler));
+                    .route_service("/pay/{id}", ServeFile::new(index_path.clone()))
+                    .route_service("/checkout/{id}", ServeFile::new(index_path.clone()))
+                    .nest_service("/assets", ServeDir::new(static_path.join("assets")))
+                    .fallback(not_found_handler);
+            } else {
+                let spa = ServeDir::new(static_path).fallback(ServeFile::new(index_path));
+                router = router.fallback_service(spa);
             }
-            let spa = ServeDir::new(static_path).fallback(ServeFile::new(index_path));
-            router = router.fallback_service(spa);
         }
     }
 
@@ -250,33 +278,80 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Resolves the caller's real IP for per-IP auth brute-force isolation.
-/// Only trusts `X-Forwarded-For` / `X-Real-IP` when the TCP peer is explicitly listed in `server.trusted_proxies`.
-fn resolve_client_ip(peer: SocketAddr, headers: &HeaderMap, trusted_proxies: &[String]) -> String {
-    let peer_ip = peer.ip().to_string();
-    let is_trusted_proxy = trusted_proxies
-        .iter()
-        .any(|p| p.trim() == "*" || p.trim() == peer_ip);
-    if is_trusted_proxy {
-        if let Some(xff_ip) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
+/// Enforces a 30-second per-request deadline on all non-SSE endpoints to mitigate slow-body / stalled-handler DoS.
+async fn request_timeout_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.uri().path().ends_with("/events") {
+        return next.run(req).await;
+    }
+    match tokio::time::timeout(Duration::from_secs(30), next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::REQUEST_TIMEOUT,
+            Json(serde_json::json!({ "error": "request timed out" })),
+        )
+            .into_response(),
+    }
+}
+
+/// Pre-authentication middleware for large-body admin endpoints (e.g. 2 MiB SOL pool upload)
+/// so unauthenticated callers are rejected and rate-limited BEFORE Axum buffers/parses the JSON body.
+async fn pre_auth_admin_middleware(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, ApiError> {
+    check_admin_auth(peer, req.headers(), &state)?;
+    Ok(next.run(req).await)
+}
+
+/// Resolves the caller's canonical IP for per-IP auth brute-force isolation & rate limiting.
+/// Only trusts `X-Forwarded-For` / `X-Real-IP` when the TCP peer matches an explicit IP or CIDR in
+/// `server.trusted_proxies` (normalizing IPv4-mapped IPv6 like `::ffff:127.0.0.1` -> `127.0.0.1`
+/// and never accepting wildcard `"*"`). Walks `X-Forwarded-For` right-to-left skipping trusted hops.
+pub(crate) fn resolve_client_ip(
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> String {
+    let peer_ip = crate::security::canonical_ip(peer.ip());
+    let matches_trusted = |ip: IpAddr| {
+        trusted_proxies
+            .iter()
+            .any(|p| crate::security::ip_matches_trusted_proxy(ip, p))
+    };
+    if matches_trusted(peer_ip) {
+        let xff_chain: Vec<IpAddr> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
             .map(str::trim)
-            .filter(|s| s.parse::<IpAddr>().is_ok())
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+            .map(crate::security::canonical_ip)
+            .collect();
+        if let Some(client_ip) = xff_chain
+            .iter()
+            .rev()
+            .find(|&&ip| !matches_trusted(ip))
+            .or_else(|| xff_chain.last())
         {
-            return xff_ip.to_string();
+            return client_ip.to_string();
         }
         if let Some(real_ip) = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|s| s.parse::<IpAddr>().is_ok())
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .map(crate::security::canonical_ip)
         {
             return real_ip.to_string();
         }
     }
-    peer_ip
+    peer_ip.to_string()
 }
 
 pub(crate) fn check_merchant_auth(
@@ -549,7 +624,7 @@ async fn rates_handler(
         .flatten()
         .collect();
     if quotes.is_empty() {
-        quotes = state.pricing.snapshot().await;
+        quotes = state.pricing.snapshot_for_fiat(&fiat).await;
     }
     Ok(Json(RatesResponse { fiat, quotes }))
 }
@@ -761,6 +836,7 @@ async fn create_invoice_handler(
         ));
     }
 
+    reject_reserved_metadata(&req.metadata)?;
     let input = CreateInvoiceInput {
         chain: req.chain,
         asset: req.asset,
@@ -808,6 +884,137 @@ fn validate_fiat_bounds(fiat_dec: Decimal, cfg: &AppConfig) -> Result<(), ApiErr
     Ok(())
 }
 
+fn verify_invoice_idempotency_match(
+    existing: &Invoice,
+    req: &CreateInvoiceInput,
+    cfg: &AppConfig,
+) -> Result<(), ApiError> {
+    let req_asset = req.asset.trim();
+    if existing.chain != req.chain || !existing.asset.eq_ignore_ascii_case(req_asset) {
+        return Err(ApiError::conflict(
+            "Idempotency-Key was already used with different chain or asset",
+        ));
+    }
+    match (req.fiat_amount.as_deref(), req.crypto_amount.as_deref()) {
+        (Some(fiat_str), None) => {
+            let req_fiat_ccy = req
+                .fiat_currency
+                .as_deref()
+                .unwrap_or("USD")
+                .trim()
+                .to_ascii_uppercase();
+            let req_fiat_norm = Decimal::from_str(fiat_str.trim())
+                .ok()
+                .map(|d| d.normalize().to_string());
+            if existing.fiat_currency.as_deref() != Some(req_fiat_ccy.as_str())
+                || existing.fiat_amount != req_fiat_norm
+            {
+                return Err(ApiError::conflict(
+                    "Idempotency-Key was already used with different fiat_currency or fiat_amount",
+                ));
+            }
+        }
+        (None, Some(crypto_str)) => {
+            let Ok(req_atomic) = AtomicAmount::parse_decimal_ceil(crypto_str, existing.decimals)
+            else {
+                return Err(ApiError::bad_request(format!(
+                    "invalid crypto_amount: {crypto_str}"
+                )));
+            };
+            if existing.fiat_amount.is_some() {
+                return Err(ApiError::conflict(
+                    "Idempotency-Key was already used with a fiat-denominated invoice",
+                ));
+            }
+            let amount_ok = if existing.address_mode == AddressMode::TreasuryAmount {
+                // TreasuryAmount allocates a unique suffix `base + slot * step` (0..500)
+                let step = cfg
+                    .amount_suffix_step_for(existing.chain, existing.decimals)
+                    .max(1);
+                let delta = existing.expected_atomic.0.checked_sub(req_atomic.0);
+                delta.is_some_and(|d| d % step == 0 && d / step < 500)
+            } else {
+                req_atomic == existing.expected_atomic
+            };
+            if !amount_ok {
+                return Err(ApiError::conflict(
+                    "Idempotency-Key was already used with different crypto_amount",
+                ));
+            }
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "provide either fiat_amount (with optional fiat_currency) or crypto_amount, not both",
+            ));
+        }
+    }
+    if req.address_mode.is_some_and(|m| m != existing.address_mode)
+        || req.sol_mode.is_some_and(|m| Some(m) != existing.sol_mode)
+        || existing.external_id != req.external_id
+        || existing.webhook_url != req.webhook_url
+        || existing.return_url != req.return_url
+        || existing.metadata != req.metadata
+    {
+        return Err(ApiError::conflict(
+            "Idempotency-Key was already used with different invoice parameters",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_checkout_session_idempotency_match(
+    existing: &CheckoutSession,
+    req: &CreateCheckoutSessionInput,
+) -> Result<(), ApiError> {
+    let req_ccy = req.fiat_currency.trim().to_ascii_uppercase();
+    let req_amt_norm = Decimal::from_str(req.fiat_amount.trim())
+        .ok()
+        .map(|d| d.normalize().to_string());
+    let req_allowed_assets = req.allowed_assets.as_ref().map(|list| {
+        list.iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+    });
+    if existing.fiat_currency != req_ccy
+        || Some(existing.fiat_amount.clone()) != req_amt_norm
+        || existing.allowed_chains != req.allowed_chains
+        || existing.allowed_assets != req_allowed_assets
+        || existing.external_id != req.external_id
+        || existing.webhook_url != req.webhook_url
+        || existing.return_url != req.return_url
+        || existing.metadata != req.metadata
+    {
+        return Err(ApiError::conflict(
+            "Idempotency-Key was already used with different checkout session parameters",
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_fiat_bounds_usd(
+    fiat_ccy: &str,
+    fiat_dec: Decimal,
+    state: &AppState,
+) -> Result<Decimal, ApiError> {
+    if fiat_dec <= Decimal::ZERO {
+        return Err(ApiError::bad_request("fiat_amount must be > 0"));
+    }
+    let usd_equiv = if fiat_ccy.eq_ignore_ascii_case("USD") {
+        fiat_dec
+    } else {
+        match state.pricing.fiat_to_usd(fiat_ccy, fiat_dec).await {
+            Ok(u) => u,
+            Err(e) => {
+                warn!(fiat = fiat_ccy, error = %e, "fiat_to_usd normalization unavailable; validating raw amount");
+                fiat_dec
+            }
+        }
+    };
+    validate_fiat_bounds(usd_equiv, &state.cfg)?;
+    Ok(usd_equiv)
+}
+
 pub(crate) async fn create_invoice_core(
     state: &AppState,
     req: CreateInvoiceInput,
@@ -815,10 +1022,11 @@ pub(crate) async fn create_invoice_core(
     if let Some(ref key) = req.idempotency_key
         && let Some(existing) = state
             .storage
-            .find_invoice_by_idempotency(key)
+            .find_invoice_by_idempotency(state.cfg.server.network, key)
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?
     {
+        verify_invoice_idempotency_match(&existing, &req, &state.cfg)?;
         return Ok((existing, false));
     }
 
@@ -867,7 +1075,7 @@ pub(crate) async fn create_invoice_core(
         .ok_or_else(|| ApiError::bad_request(format!("chain {} is not enabled", req.chain)))?;
 
     // Fiat conversion OR direct crypto amount (mutually exclusive)
-    let (expected_atomic, fiat_currency, fiat_amount, locked_rate) = match (
+    let (expected_atomic, fiat_currency, fiat_amount, locked_rate, usd_equiv_fiat) = match (
         req.fiat_amount.as_deref(),
         req.crypto_amount.as_deref(),
     ) {
@@ -891,7 +1099,7 @@ pub(crate) async fn create_invoice_core(
             }
             let fiat_dec = Decimal::from_str(fiat_str.trim())
                 .map_err(|_| ApiError::bad_request(format!("invalid fiat_amount: {fiat_str}")))?;
-            validate_fiat_bounds(fiat_dec, &state.cfg)?;
+            let usd_equiv = validate_fiat_bounds_usd(&fiat_ccy, fiat_dec, state).await?;
 
             let quote = state
                 .pricing
@@ -905,12 +1113,13 @@ pub(crate) async fn create_invoice_core(
                 Some(fiat_ccy),
                 Some(fiat_dec.normalize().to_string()),
                 Some(quote.rate.normalize().to_string()),
+                Some(usd_equiv),
             )
         }
         (None, Some(crypto_str)) => {
             let atomic = AtomicAmount::parse_decimal_ceil(crypto_str, asset.decimals)
                 .map_err(|e| ApiError::bad_request(e.to_string()))?;
-            (atomic, None, None, None)
+            (atomic, None, None, None, None)
         }
         _ => {
             return Err(ApiError::bad_request(
@@ -941,12 +1150,9 @@ pub(crate) async fn create_invoice_core(
         }
     }
 
-    let parsed_fiat_dec = fiat_amount
-        .as_deref()
-        .and_then(|s| Decimal::from_str(s).ok());
     let address_mode = state
         .cfg
-        .resolve_address_mode(&asset, req.address_mode, parsed_fiat_dec)
+        .resolve_address_mode(&asset, req.address_mode, usd_equiv_fiat)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
     let now = Utc::now().timestamp();
@@ -1028,6 +1234,7 @@ pub(crate) async fn create_invoice_core(
         resolved_at: None,
         resolved_note: None,
         refund_tx_hash: None,
+        cancelled_at: None,
         expires_at,
         watch_until,
         created_at: now,
@@ -1038,13 +1245,48 @@ pub(crate) async fn create_invoice_core(
         if inv.address_mode == AddressMode::TreasuryAmount {
             let _ = state.storage.release_treasury_amount_lock(&inv.id).await;
         }
+        if inv.sol_mode == Some(SolMode::Derived) {
+            let _ = state.storage.release_sol_pool_address(&inv.id).await;
+        }
         // Handle concurrent duplicate Idempotency-Key races gracefully instead of returning 500
         if let Some(ref key) = inv.idempotency_key
-            && let Ok(Some(existing)) = state.storage.find_invoice_by_idempotency(key).await
+            && let Ok(Some(existing)) = state
+                .storage
+                .find_invoice_by_idempotency(state.cfg.server.network, key)
+                .await
         {
+            let crypto_amount_ok = if inv.fiat_amount.is_some() {
+                true
+            } else if existing.address_mode == AddressMode::TreasuryAmount {
+                let step = state
+                    .cfg
+                    .amount_suffix_step_for(existing.chain, existing.decimals)
+                    .max(1);
+                let delta = existing.expected_atomic.0.abs_diff(expected_atomic.0);
+                delta % step == 0 && delta / step < 500
+            } else {
+                existing.expected_atomic == inv.expected_atomic
+            };
+            if existing.chain != inv.chain
+                || !existing.asset.eq_ignore_ascii_case(&inv.asset)
+                || existing.fiat_currency != inv.fiat_currency
+                || existing.fiat_amount != inv.fiat_amount
+                || !crypto_amount_ok
+                || existing.address_mode != inv.address_mode
+                || existing.sol_mode != inv.sol_mode
+                || existing.external_id != inv.external_id
+                || existing.webhook_url != inv.webhook_url
+                || existing.return_url != inv.return_url
+                || existing.metadata != inv.metadata
+            {
+                return Err(ApiError::conflict(
+                    "Idempotency-Key was already used with different invoice parameters",
+                ));
+            }
             return Ok((existing, false));
         }
-        return Err(ApiError::internal(insert_err.to_string()));
+        warn!(invoice_id = %inv.id, error = %insert_err, "insert_invoice db error");
+        return Err(ApiError::internal("failed to persist invoice"));
     }
 
     state.watcher_wakeup.notify_one();
@@ -1062,7 +1304,7 @@ async fn cancel_invoice_handler(
     let now = Utc::now().timestamp();
     match state
         .storage
-        .cancel_invoice(&id, now)
+        .cancel_invoice(state.cfg.server.network, &id, now)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
     {
@@ -1155,10 +1397,11 @@ pub(crate) async fn create_checkout_session_core(
     if let Some(ref key) = req.idempotency_key
         && let Some(existing) = state
             .storage
-            .find_checkout_session_by_idempotency(key)
+            .find_checkout_session_by_idempotency(state.cfg.server.network, key)
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?
     {
+        verify_checkout_session_idempotency_match(&existing, &req)?;
         return Ok((existing, false));
     }
 
@@ -1176,7 +1419,7 @@ pub(crate) async fn create_checkout_session_core(
     }
     let fiat_dec = Decimal::from_str(req.fiat_amount.trim())
         .map_err(|_| ApiError::bad_request(format!("invalid fiat_amount: {}", req.fiat_amount)))?;
-    validate_fiat_bounds(fiat_dec, &state.cfg)?;
+    let _ = validate_fiat_bounds_usd(&fiat_ccy, fiat_dec, state).await?;
 
     if let Some(ref url) = req.webhook_url {
         let policy = state.cfg.server.webhook_ssrf_policy();
@@ -1244,12 +1487,26 @@ pub(crate) async fn create_checkout_session_core(
         if let Some(ref key) = sess.idempotency_key
             && let Ok(Some(existing)) = state
                 .storage
-                .find_checkout_session_by_idempotency(key)
+                .find_checkout_session_by_idempotency(state.cfg.server.network, key)
                 .await
         {
+            if existing.fiat_currency != sess.fiat_currency
+                || existing.fiat_amount != sess.fiat_amount
+                || existing.allowed_chains != sess.allowed_chains
+                || existing.allowed_assets != sess.allowed_assets
+                || existing.external_id != sess.external_id
+                || existing.webhook_url != sess.webhook_url
+                || existing.return_url != sess.return_url
+                || existing.metadata != sess.metadata
+            {
+                return Err(ApiError::conflict(
+                    "Idempotency-Key was already used with different checkout session parameters",
+                ));
+            }
             return Ok((existing, false));
         }
-        return Err(ApiError::internal(insert_err.to_string()));
+        warn!(session_id = %sess.id, error = %insert_err, "insert_checkout_session db error");
+        return Err(ApiError::internal("failed to persist checkout session"));
     }
 
     Ok((sess, true))
@@ -1397,6 +1654,7 @@ async fn create_checkout_session_handler(
         ));
     }
 
+    reject_reserved_metadata(&req.metadata)?;
     let input = CreateCheckoutSessionInput {
         fiat_currency: req.fiat_currency.unwrap_or_else(|| "USD".into()),
         fiat_amount: req.fiat_amount,
@@ -1433,7 +1691,11 @@ async fn get_checkout_session_handler(
         .storage
         .get_checkout_session(&id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| {
+            warn!(session_id = %id, error = %e, "get_checkout_session db error");
+            ApiError::internal("internal server error")
+        })?
+        .filter(|s| s.network == state.cfg.server.network)
         .ok_or_else(|| ApiError::not_found(format!("checkout session {id} not found")))?;
 
     Ok(Json(build_checkout_session_view(&state, &sess).await))
@@ -1455,12 +1717,32 @@ async fn select_checkout_session_handler(
 ) -> Result<Json<InvoiceView>, ApiError> {
     if state.cfg.server.headless {
         check_merchant_auth(peer, &headers, &state)?;
+    } else {
+        let client_ip = resolve_client_ip(peer, &headers, &state.cfg.server.trusted_proxies);
+        if let Err(retry_after) = state
+            .rate_limiter
+            .check(&format!("checkout_select:{client_ip}"))
+        {
+            return Err(ApiError::too_many_requests(
+                "rate limit exceeded for checkout selection",
+                Some(retry_after),
+            ));
+        }
     }
+
+    // Serialize concurrent `/select` requests for the same checkout session so parallel bursts
+    // can never allocate & orphan multiple SOL pool addresses or burn HD derivation indices.
+    let _session_guard = checkout_select_lock(&id).lock().await;
+
     let sess = state
         .storage
         .get_checkout_session(&id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| {
+            warn!(session_id = %id, error = %e, "select_checkout_session db error");
+            ApiError::internal("internal server error")
+        })?
+        .filter(|s| s.network == state.cfg.server.network)
         .ok_or_else(|| ApiError::not_found(format!("checkout session {id} not found")))?;
 
     // Already selected -> return the bound invoice idempotently
@@ -1469,13 +1751,20 @@ async fn select_checkout_session_handler(
             .storage
             .get_invoice(inv_id)
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
+            .map_err(|e| {
+                warn!(invoice_id = %inv_id, error = %e, "get_invoice db error");
+                ApiError::internal("internal server error")
+            })?
+            .filter(|i| i.network == state.cfg.server.network)
     {
         let payments = state
             .storage
             .list_payments_for_invoice(&inv.id)
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+            .map_err(|e| {
+                warn!(invoice_id = %inv.id, error = %e, "list_payments db error");
+                ApiError::internal("internal server error")
+            })?;
         return Ok(Json(to_public_invoice_view(
             &inv,
             Some(payments),
@@ -1590,14 +1879,21 @@ async fn get_invoice_handler(
         .storage
         .get_invoice(&id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| {
+            warn!(invoice_id = %id, error = %e, "get_invoice db error");
+            ApiError::internal("internal server error")
+        })?
+        .filter(|i| i.network == state.cfg.server.network)
         .ok_or_else(|| ApiError::not_found(format!("invoice {id} not found")))?;
 
     let payments = state
         .storage
         .list_payments_for_invoice(&id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(|e| {
+            warn!(invoice_id = %id, error = %e, "list_payments db error");
+            ApiError::internal("internal server error")
+        })?;
 
     let view = if state.cfg.server.headless {
         to_invoice_view(&inv, Some(payments), &state.cfg)
@@ -1607,12 +1903,12 @@ async fn get_invoice_handler(
     Ok(Json(view))
 }
 
-struct GuardedStream<S> {
+struct GuardedStream<S: ?Sized> {
     inner: Pin<Box<S>>,
     _guard: SseGuard,
 }
 
-impl<S: Stream> Stream for GuardedStream<S> {
+impl<S: Stream + ?Sized> Stream for GuardedStream<S> {
     type Item = S::Item;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -1629,22 +1925,27 @@ async fn invoice_sse_handler(
     if state.cfg.server.headless {
         check_merchant_auth(peer, &headers, &state)?;
     }
+    let client_ip = resolve_client_ip(peer, &headers, &state.cfg.server.trusted_proxies);
+    // Subscribe BEFORE fetching the initial DB snapshot so a transition occurring between read
+    // and subscribe is never missed.
+    let rx = state.tx_events.subscribe();
     let initial = state
         .storage
         .get_invoice(&id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| {
+            warn!(invoice_id = %id, error = %e, "invoice_sse db error");
+            ApiError::internal("internal server error")
+        })?
+        .filter(|i| i.network == state.cfg.server.network)
         .ok_or_else(|| ApiError::not_found(format!("invoice {id} not found")))?;
 
     let guard = state
         .sse_tracker
-        .try_acquire(&id)
+        .try_acquire_for_ip(&id, Some(&client_ip))
         .map_err(|msg| ApiError::too_many_requests(msg, Some(10)))?;
 
-    let rx = state.tx_events.subscribe();
-    let target_id = id.clone();
     let cfg = state.cfg.clone();
-
     let first_view = if cfg.server.headless {
         to_invoice_view(&initial, None, &cfg)
     } else {
@@ -1655,29 +1956,69 @@ async fn invoice_sse_handler(
         Event::default().event("invoice").data(first_json),
     ));
 
-    let updates = BroadcastStream::new(rx).filter_map(move |msg| {
-        let Ok(update) = msg else {
-            return None;
-        };
-        if update.invoice.id != target_id {
-            return None;
-        }
-        let view = if cfg.server.headless {
-            to_invoice_view(&update.invoice, None, &cfg)
-        } else {
-            to_public_invoice_view(&update.invoice, None, &cfg)
-        };
-        let data = serde_json::to_string(&view).ok()?;
-        Some(Ok::<Event, Infallible>(
-            Event::default().event("invoice").data(data),
-        ))
-    });
+    // Close immediately after emitting snapshot for already-terminal or expired/cancelled invoices
+    // to prevent attackers from holding SSE slots open indefinitely with old invoice IDs.
+    let close_immediately = initial.status.is_terminal()
+        || matches!(initial.status, InvoiceStatus::Expired | InvoiceStatus::Cancelled);
 
-    let combined = GuardedStream {
-        inner: Box::pin(initial_stream.chain(updates)),
+    let combined: Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> = if close_immediately
+    {
+        drop(rx);
+        Box::pin(initial_stream)
+    } else {
+        let target_id = id.clone();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1_800);
+        // Actively race `rx.recv()` against `sleep_until(deadline)` so idle SSE connections ALWAYS
+        // terminate after 30 minutes (releasing `SseGuard` and socket) and ALSO close immediately
+        // after forwarding a terminal/expired/cancelled invoice transition.
+        let updates = futures_util::stream::unfold(
+            (rx, false, target_id, cfg),
+            move |(mut rx, finished, target_id, cfg)| async move {
+                if finished {
+                    return None;
+                }
+                loop {
+                    let msg = tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => return None,
+                        res = rx.recv() => res,
+                    };
+                    match msg {
+                        Ok(update) => {
+                            if update.invoice.id != target_id {
+                                continue;
+                            }
+                            let is_done = update.invoice.status.is_terminal()
+                                || matches!(
+                                    update.invoice.status,
+                                    InvoiceStatus::Expired | InvoiceStatus::Cancelled
+                                );
+                            let view = if cfg.server.headless {
+                                to_invoice_view(&update.invoice, None, &cfg)
+                            } else {
+                                to_public_invoice_view(&update.invoice, None, &cfg)
+                            };
+                            let Ok(data) = serde_json::to_string(&view) else {
+                                continue;
+                            };
+                            let ev = Ok::<Event, Infallible>(
+                                Event::default().event("invoice").data(data),
+                            );
+                            return Some((ev, (rx, is_done, target_id, cfg)));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            },
+        );
+        Box::pin(initial_stream.chain(updates))
+    };
+
+    let guarded = GuardedStream {
+        inner: combined,
         _guard: guard,
     };
-    Ok(Sse::new(combined).keep_alive(
+    Ok(Sse::new(guarded).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("ping"),
@@ -1837,6 +2178,7 @@ async fn admin_simulate_payment(
         .get_invoice(&id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
+        .filter(|i| i.network == state.cfg.server.network)
         .ok_or_else(|| ApiError::not_found(format!("invoice {id} not found")))?;
 
     let amount = match req.amount {
@@ -1861,6 +2203,7 @@ async fn admin_simulate_payment(
         },
         confirmations: confs,
         is_confirmed: confs >= inv.required_confirmations,
+        stealth_key: None,
     };
 
     let (updated, event) = state
@@ -1981,7 +2324,13 @@ async fn admin_resolve_exception(
 
     let updated = state
         .storage
-        .resolve_exception(&id, note, refund_tx, Utc::now().timestamp())
+        .resolve_exception(
+            state.cfg.server.network,
+            &id,
+            note,
+            refund_tx,
+            Utc::now().timestamp(),
+        )
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("invoice {id} not found")))?;
@@ -2091,11 +2440,23 @@ pub fn format_sweep_csv(rows: &[SweepExportRow]) -> String {
     out
 }
 
+/// RFC 4180 CSV escaping with spreadsheet formula-injection neutralization (prefixes leading `=`, `+`, `-`, `@`, `\t`, `\r` with `'`).
 fn csv_escape(field: &str) -> String {
-    if field.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
+    let trimmed_start = field.trim_start_matches(' ');
+    let needs_formula_guard = trimmed_start
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+        || field.starts_with(['\t', '\r']);
+    let safe = if needs_formula_guard {
+        format!("'{field}")
     } else {
         field.to_string()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 
@@ -2137,6 +2498,7 @@ async fn admin_reconcile_tx(
         .get_invoice(&id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
+        .filter(|i| i.network == state.cfg.server.network)
         .ok_or_else(|| ApiError::not_found(format!("invoice {id} not found")))?;
 
     let adapter = state
@@ -2248,6 +2610,7 @@ async fn admin_force_resolve(
         .get_invoice(&id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
+        .filter(|i| i.network == state.cfg.server.network)
         .ok_or_else(|| ApiError::not_found(format!("invoice {id} not found")))?;
 
     if inv.status.is_terminal() {
@@ -2276,6 +2639,7 @@ async fn admin_force_resolve(
         block_hash: Some(reason.chars().take(128).collect()),
         confirmations: inv.required_confirmations,
         is_confirmed: true,
+        stealth_key: None,
     };
 
     tracing::warn!(
@@ -3251,5 +3615,186 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(auth_sess.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn xff_right_to_left_parsing_and_csv_formula_neutralization() {
+        // Spoofed leftmost X-Forwarded-For must be ignored; rightmost untrusted hop wins
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            "1.2.3.4, 198.51.100.22, 10.0.0.5".parse().unwrap(),
+        );
+        let peer: SocketAddr = "127.0.0.1:44321".parse().unwrap();
+        let trusted = vec!["127.0.0.1".to_string(), "10.0.0.5".to_string()];
+        assert_eq!(resolve_client_ip(peer, &headers, &trusted), "198.51.100.22");
+
+        // Untrusted direct peer cannot spoof XFF at all
+        assert_eq!(
+            resolve_client_ip("203.0.113.9:12345".parse().unwrap(), &headers, &trusted),
+            "203.0.113.9"
+        );
+
+        // CSV formula injection prefixes must be neutralized with leading single quote
+        assert_eq!(csv_escape("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(csv_escape("+1+1"), "'+1+1");
+        assert_eq!(csv_escape("-2+3"), "'-2+3");
+        assert_eq!(csv_escape("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+        assert_eq!(csv_escape("normal_order_123"), "normal_order_123");
+    }
+
+    #[tokio::test]
+    async fn rest_api_rejects_reserved_metadata_and_stealth_blocks_index_html() {
+        let mut cfg: AppConfig = toml::from_str(include_str!("../config.testnet.toml")).unwrap();
+        cfg.server.db_path = ":memory:".into();
+        cfg.server.expose_admin_ui = Some(false);
+        cfg.payouts.enabled = true;
+        let static_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            static_dir.path().join("index.html"),
+            "<!doctype html><title>AdminUI</title>",
+        )
+        .unwrap();
+        cfg.server.static_dir = Some(static_dir.path().to_string_lossy().to_string());
+
+        let storage = Storage::connect(&cfg.server.db_path).await.unwrap();
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let chains = ChainRegistry::build(&cfg, http_client.clone()).unwrap();
+        let pricing = PricingService::new(http_client.clone(), cfg.pricing.clone());
+        let alerts = AlertService::new(http_client.clone(), cfg.alerts.clone(), cfg.server.network);
+        let (tx_events, _) = broadcast::channel(16);
+        let state = AppState {
+            cfg: cfg.clone(),
+            storage,
+            chains,
+            pricing,
+            alerts,
+            rate_limiter: RateLimiter::new(0),
+            auth_fail_limiter: RateLimiter::new(100),
+            sse_tracker: SseTracker::new(0, 0),
+            health_cache: Arc::new(Mutex::new(None)),
+            tx_events,
+            watcher_wakeup: Arc::new(Notify::new()),
+            webhook_wakeup: Arc::new(Notify::new()),
+        };
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        // 1. Reserved `_epay` metadata key injection must be rejected on REST invoice creation
+        let resp = http
+            .post(format!("{base}/v1/invoices"))
+            .header("X-Api-Key", "dev-api-key")
+            .json(&serde_json::json!({
+                "chain": "eth",
+                "asset": "USDT",
+                "crypto_amount": "10",
+                "metadata": { "_epay": { "notify_url": "https://evil.test/cb" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. When expose_admin_ui = false, `/index.html`, `/admin`, and `/Admin` must all 404
+        for path in ["/index.html", "/admin", "/Admin"] {
+            assert_eq!(
+                http.get(format!("{base}{path}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND,
+                "expected 404 for {path} when expose_admin_ui = false"
+            );
+        }
+
+        // 3. Conflicting Idempotency-Key parameters on POST /v1/invoices must return 409 Conflict
+        let ok_idem = http
+            .post(format!("{base}/v1/invoices"))
+            .header("X-Api-Key", "dev-api-key")
+            .header("Idempotency-Key", "idem-conflict-1")
+            .json(&serde_json::json!({
+                "chain": "eth",
+                "asset": "USDT",
+                "crypto_amount": "10",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_idem.status(), StatusCode::CREATED);
+        let bad_idem = http
+            .post(format!("{base}/v1/invoices"))
+            .header("X-Api-Key", "dev-api-key")
+            .header("Idempotency-Key", "idem-conflict-1")
+            .json(&serde_json::json!({
+                "chain": "eth",
+                "asset": "USDT",
+                "crypto_amount": "99",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_idem.status(), StatusCode::CONFLICT);
+
+        // 4. Pre-auth middleware rejects unauthenticated POST /v1/admin/sol-pool with 401 even on malformed JSON
+        let unauth_pool = http
+            .post(format!("{base}/v1/admin/sol-pool"))
+            .header("Content-Type", "application/json")
+            .body("{not-even-valid-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_pool.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Merchant api_key must NOT be able to view or cancel an admin-created Sweep payout
+        let sweep_resp = http
+            .post(format!("{base}/v1/payouts"))
+            .header("X-Api-Key", "dev-admin-key")
+            .json(&serde_json::json!({
+                "chain": "eth",
+                "asset": "USDT",
+                "kind": "sweep",
+                "to_address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+                "amount": "20",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sweep_resp.status(), StatusCode::CREATED);
+        let sweep_body: Value = sweep_resp.json().await.unwrap();
+        let sweep_id = sweep_body["id"].as_str().unwrap();
+
+        assert_eq!(
+            http.get(format!("{base}/v1/payouts/{sweep_id}"))
+                .header("X-Api-Key", "dev-api-key")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            http.post(format!("{base}/v1/payouts/{sweep_id}/cancel"))
+                .header("X-Api-Key", "dev-api-key")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 }

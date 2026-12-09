@@ -38,6 +38,48 @@ impl AtomicAmount {
         format!("{whole}.{frac_trimmed}")
     }
 
+    /// Parse a decimal crypto amount string into atomic units (flooring at precision — safe for upper-bound caps)
+    pub fn parse_decimal_floor(input: &str, decimals: u8) -> Result<Self, DomainError> {
+        let dec = Decimal::from_str(input.trim())
+            .map_err(|_| DomainError::InvalidInput(format!("invalid decimal amount: {input}")))?;
+        Self::from_decimal_floor(dec, decimals)
+    }
+
+    /// Convert a non-negative Decimal crypto amount to atomic units (floor-rounded for caps)
+    pub fn from_decimal_floor(amount: Decimal, decimals: u8) -> Result<Self, DomainError> {
+        if amount < Decimal::ZERO {
+            return Err(DomainError::InvalidInput(
+                "amount must be non-negative".into(),
+            ));
+        }
+        if amount.is_zero() {
+            return Ok(Self::ZERO);
+        }
+        let scale = pow10_decimal(decimals)?;
+        let scaled = amount
+            .checked_mul(scale)
+            .ok_or_else(|| DomainError::Overflow("decimal scaling overflow".into()))?;
+        let floored = scaled.floor();
+        let atomic = floored
+            .to_u128()
+            .ok_or_else(|| DomainError::Overflow("atomic amount exceeds u128".into()))?;
+        Ok(Self(atomic))
+    }
+
+    /// Convert atomic units to an exact Decimal in human units (for cross-chain normalized accounting).
+    /// Uses `try_from_i128_with_scale` so values >= 2^96 return `Err(DomainError::Overflow)` instead of panicking.
+    pub fn to_decimal(self, decimals: u8) -> Result<Decimal, DomainError> {
+        if decimals > 28 {
+            return Err(DomainError::InvalidInput(format!(
+                "unsupported decimals {decimals} (max 28)"
+            )));
+        }
+        let raw_i128 = i128::try_from(self.0)
+            .map_err(|_| DomainError::Overflow("atomic amount exceeds i128".into()))?;
+        Decimal::try_from_i128_with_scale(raw_i128, u32::from(decimals))
+            .map_err(|_| DomainError::Overflow("atomic amount exceeds Decimal 96-bit mantissa".into()))
+    }
+
     /// Parse a decimal crypto amount string into atomic units (rounding up at precision)
     pub fn parse_decimal_ceil(input: &str, decimals: u8) -> Result<Self, DomainError> {
         let dec = Decimal::from_str(input.trim())
@@ -152,5 +194,17 @@ mod tests {
         // 50 bps = 0.5%
         let min_ok = amt.min_accepted_with_tolerance(50);
         assert_eq!(min_ok.0, 99_500_000_000_000_000_000);
+    }
+
+    #[test]
+    fn to_decimal_returns_overflow_error_above_96_bits_without_panicking() {
+        // 2^96 exceeds rust_decimal's 96-bit mantissa; must return Err, never panic
+        assert!(AtomicAmount(1u128 << 96).to_decimal(6).is_err());
+        assert!(AtomicAmount(u128::MAX).to_decimal(18).is_err());
+        assert!(AtomicAmount(100).to_decimal(29).is_err());
+        assert_eq!(
+            AtomicAmount(123_456_789).to_decimal(6).unwrap(),
+            Decimal::from_str("123.456789").unwrap()
+        );
     }
 }

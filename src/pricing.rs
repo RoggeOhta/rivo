@@ -57,7 +57,7 @@ impl PricingService {
             return;
         }
         // Pre-warm the 1-hour USD->fiat FX table once so parallel asset quotes don't stampede upstream APIs
-        if self.get_usd_fx_rate(&fiat_up).await.is_ok() {
+        if self.get_usd_fx_rate_with_ts(&fiat_up).await.is_ok() {
             return;
         }
         // Fallback: single batched CoinGecko request for all missing assets instead of N individual calls
@@ -107,10 +107,14 @@ impl PricingService {
         };
         if bps > 0 && quote.rate > Decimal::ZERO {
             // Effective rate = spot * 10_000 / (10_000 + bps) => crypto_amount = fiat / effective_rate = (fiat / spot) * (1 + bps/10_000)
-            let num = quote.rate * Decimal::from(10_000u32);
             let den = Decimal::from(10_000u32 + bps);
-            quote.rate = (num / den).round_dp(8).normalize();
-            quote.source = format!("{}+{}bps", quote.source, bps);
+            if let Some(num) = quote.rate.checked_mul(Decimal::from(10_000u32))
+                && let Some(adj) = num.checked_div(den)
+                && adj > Decimal::ZERO
+            {
+                quote.rate = adj.round_dp(8).normalize();
+                quote.source = format!("{}+{}bps", quote.source, bps);
+            }
         }
         quote
     }
@@ -146,43 +150,86 @@ impl PricingService {
         // 3. CoinGecko fallback -> bounded stale cache
         let mut errors = Vec::new();
 
-        match self.fetch_kraken(&asset_up, &fiat_up).await {
-            Ok(Some(rate)) => {
-                return Ok(self.store_cache(key, rate, "kraken", now).await);
-            }
+        // Query Kraken & Binance concurrently with tight per-provider timeouts so a single
+        // stalled exchange never stalls fallback, and cross-check deviation when both respond.
+        let (kraken_res, binance_res) = tokio::join!(
+            self.fetch_kraken(&asset_up, &fiat_up),
+            self.fetch_binance(&asset_up, &fiat_up),
+        );
+        let mut live_quotes: Vec<(Decimal, &'static str)> = Vec::new();
+        match kraken_res {
+            Ok(Some(rate)) => live_quotes.push((rate, "kraken")),
             Ok(None) => {}
             Err(e) => {
-                warn!(asset = %asset_up, fiat = %fiat_up, error = %e, "kraken price fetch failed, trying fallback");
+                warn!(asset = %asset_up, fiat = %fiat_up, error = %e, "kraken price fetch failed");
                 errors.push(format!("kraken: {e}"));
             }
         }
-
-        match self.fetch_binance(&asset_up, &fiat_up).await {
-            Ok(Some(rate)) => {
-                return Ok(self.store_cache(key, rate, "binance", now).await);
-            }
+        match binance_res {
+            Ok(Some(rate)) => live_quotes.push((rate, "binance")),
             Ok(None) => {}
             Err(e) => {
-                warn!(asset = %asset_up, fiat = %fiat_up, error = %e, "binance price fetch failed, trying fallback");
+                warn!(asset = %asset_up, fiat = %fiat_up, error = %e, "binance price fetch failed");
                 errors.push(format!("binance: {e}"));
             }
         }
-
-        match self.fetch_okx(&asset_up, &fiat_up).await {
-            Ok(Some(rate)) => {
-                return Ok(self.store_cache(key, rate, "okx", now).await);
+        let mut okx_attempted = false;
+        if live_quotes.len() == 2 {
+            let (r1, _) = live_quotes[0];
+            let (r2, _) = live_quotes[1];
+            let (lo, hi) = if r1 <= r2 { (r1, r2) } else { (r2, r1) };
+            // Reject > 10% single-exchange glitch/wick unless a 3rd tie-breaker (OKX) resolves it
+            let max_spread = Decimal::new(110, 2); // 1.10x
+            let within_spread = lo.checked_mul(max_spread).is_some_and(|lim| hi <= lim);
+            if within_spread
+                && let Some(sum) = r1.checked_add(r2)
+                && let Some(avg) = sum.checked_div(Decimal::from(2))
+            {
+                return Ok(self
+                    .store_cache(key, avg.round_dp(8).normalize(), "kraken+binance", now)
+                    .await);
             }
-            Ok(None) => {}
-            Err(e) => {
-                warn!(asset = %asset_up, fiat = %fiat_up, error = %e, "okx price fetch failed, trying fallback");
-                errors.push(format!("okx: {e}"));
+            warn!(
+                asset = %asset_up,
+                fiat = %fiat_up,
+                kraken = %r1,
+                binance = %r2,
+                "exchange spot price divergence >10%; consulting OKX tie-breaker"
+            );
+            okx_attempted = true;
+            if let Ok(Some(r3)) = self.fetch_okx(&asset_up, &fiat_up).await {
+                let mut three = [r1, r2, r3];
+                three.sort();
+                return Ok(self
+                    .store_cache(key, three[1], "median(kraken,binance,okx)", now)
+                    .await);
+            }
+            errors.push(format!(
+                "spot divergence >10% between kraken ({r1}) and binance ({r2})"
+            ));
+        } else if let Some((rate, src)) = live_quotes.into_iter().next() {
+            return Ok(self.store_cache(key, rate, src, now).await);
+        }
+
+        if !okx_attempted {
+            match self.fetch_okx(&asset_up, &fiat_up).await {
+                Ok(Some(rate)) => {
+                    return Ok(self.store_cache(key, rate, "okx", now).await);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(asset = %asset_up, fiat = %fiat_up, error = %e, "okx price fetch failed, trying fallback");
+                    errors.push(format!("okx: {e}"));
+                }
             }
         }
 
         if fiat_up != "USD" {
             match self.derive_via_usd_fx(&asset_up, &fiat_up).await {
-                Ok(Some((rate, src))) => {
-                    return Ok(self.store_cache(key, rate, &src, now).await);
+                Ok(Some((rate, src, effective_fetched_at))) => {
+                    return Ok(self
+                        .store_cache(key, rate, &src, effective_fetched_at)
+                        .await);
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -225,6 +272,24 @@ impl PricingService {
     pub async fn snapshot(&self) -> Vec<PriceQuote> {
         let mut list: Vec<_> = self.cache.read().await.values().cloned().collect();
         list.sort_by(|a, b| a.asset.cmp(&b.asset).then(a.fiat.cmp(&b.fiat)));
+        list
+    }
+
+    /// Returns cached quotes filtered to `fiat`, bounded by `max_stale_secs`, with configured spread applied.
+    pub async fn snapshot_for_fiat(&self, fiat: &str) -> Vec<PriceQuote> {
+        let fiat_up = fiat.trim().to_ascii_uppercase();
+        let now = Utc::now().timestamp();
+        let max_stale = self.cfg.max_stale_secs as i64;
+        let mut list: Vec<_> = self
+            .cache
+            .read()
+            .await
+            .values()
+            .filter(|q| q.fiat == fiat_up && now - q.fetched_at <= max_stale && q.rate > Decimal::ZERO)
+            .cloned()
+            .map(|q| self.apply_spread(q))
+            .collect();
+        list.sort_by(|a, b| a.asset.cmp(&b.asset));
         list
     }
 
@@ -282,6 +347,7 @@ impl PricingService {
         let resp: KrakenResp = self
             .http
             .get(url)
+            .timeout(FAST_UPSTREAM_TIMEOUT)
             .send()
             .await
             .map_err(|e| e.to_string())?
@@ -300,6 +366,9 @@ impl PricingService {
             .and_then(|t| t.c.into_iter().next())
             .ok_or_else(|| "empty kraken ticker".to_string())?;
         let dec = Decimal::from_str(&price_str).map_err(|e| e.to_string())?;
+        if dec <= Decimal::ZERO {
+            return Err(format!("non-positive kraken rate: {dec}"));
+        }
         Ok(Some(dec))
     }
 
@@ -331,6 +400,7 @@ impl PricingService {
         let resp: BinancePrice = self
             .http
             .get(url)
+            .timeout(FAST_UPSTREAM_TIMEOUT)
             .send()
             .await
             .map_err(|e| e.to_string())?
@@ -340,6 +410,9 @@ impl PricingService {
             .await
             .map_err(|e| e.to_string())?;
         let dec = Decimal::from_str(&resp.price).map_err(|e| e.to_string())?;
+        if dec <= Decimal::ZERO {
+            return Err(format!("non-positive binance rate: {dec}"));
+        }
         Ok(Some(dec))
     }
 
@@ -387,6 +460,9 @@ impl PricingService {
             .ok_or_else(|| "empty okx ticker".to_string())?
             .last;
         let dec = Decimal::from_str(&last).map_err(|e| e.to_string())?;
+        if dec <= Decimal::ZERO {
+            return Err(format!("non-positive okx rate: {dec}"));
+        }
         Ok(Some(dec))
     }
 
@@ -394,25 +470,51 @@ impl PricingService {
         &self,
         asset: &str,
         fiat: &str,
-    ) -> Result<Option<(Decimal, String)>, String> {
-        let fx = self.get_usd_fx_rate(fiat).await?;
+    ) -> Result<Option<(Decimal, String, i64)>, String> {
+        let (fx, _fx_fetched_at) = self.get_usd_fx_rate_with_ts(fiat).await?;
         let usd_quote = Box::pin(self.get_spot_rate(asset, "USD"))
             .await
             .map_err(|e| e.to_string())?;
-        let converted = (usd_quote.rate * fx).round_dp(8).normalize();
+        let converted = usd_quote
+            .rate
+            .checked_mul(fx)
+            .ok_or_else(|| "derived FX multiplication overflow".to_string())?
+            .round_dp(8)
+            .normalize();
         if converted <= Decimal::ZERO {
             return Err("derived FX rate was non-positive".into());
         }
-        Ok(Some((converted, format!("{}*fx", usd_quote.source))))
+        // Preserve `usd_quote.fetched_at` so stale USD crypto prices cannot be laundered into `now`
+        Ok(Some((
+            converted,
+            format!("{}*fx", usd_quote.source),
+            usd_quote.fetched_at,
+        )))
     }
 
-    async fn get_usd_fx_rate(&self, fiat: &str) -> Result<Decimal, String> {
+    /// Public helper for normalizing a non-USD fiat amount into USD (used for consistent USD min/max bounds).
+    pub async fn fiat_to_usd(&self, fiat: &str, amount: Decimal) -> Result<Decimal, String> {
+        let fiat_up = fiat.trim().to_ascii_uppercase();
+        if fiat_up == "USD" {
+            return Ok(amount);
+        }
+        let (fx, _) = self.get_usd_fx_rate_with_ts(&fiat_up).await?;
+        if fx <= Decimal::ZERO {
+            return Err(format!("non-positive USD/{fiat_up} FX rate"));
+        }
+        amount
+            .checked_div(fx)
+            .map(|v| v.round_dp(6))
+            .ok_or_else(|| "fiat-to-USD division overflow".into())
+    }
+
+    async fn get_usd_fx_rate_with_ts(&self, fiat: &str) -> Result<(Decimal, i64), String> {
         let now = Utc::now().timestamp();
         if let Some(cached) = self.fx_cache.read().await.as_ref()
             && now - cached.fetched_at <= FX_CACHE_TTL_SECS
             && let Some(&rate) = cached.rates.get(fiat)
         {
-            return Ok(rate);
+            return Ok((rate, cached.fetched_at));
         }
 
         // Single-flight refresh lock prevents parallel checkout quotes from stampeding upstream FX APIs
@@ -422,7 +524,7 @@ impl PricingService {
             && now - cached.fetched_at <= FX_CACHE_TTL_SECS
             && let Some(&rate) = cached.rates.get(fiat)
         {
-            return Ok(rate);
+            return Ok((rate, cached.fetched_at));
         }
 
         let fetched = match self.fetch_fx_open_er().await {
@@ -440,7 +542,9 @@ impl PricingService {
                     fetched_at: now,
                     rates,
                 });
-                maybe_rate.ok_or_else(|| format!("FX provider does not quote USD/{fiat}"))
+                maybe_rate
+                    .map(|r| (r, now))
+                    .ok_or_else(|| format!("FX provider does not quote USD/{fiat}"))
             }
             Err(err) => {
                 if let Some(cached) = self.fx_cache.read().await.as_ref()
@@ -448,7 +552,7 @@ impl PricingService {
                     && let Some(&rate) = cached.rates.get(fiat)
                 {
                     warn!(fiat, error = %err, "live FX fetch failed; serving stale cached USD FX rate");
-                    return Ok(rate);
+                    return Ok((rate, cached.fetched_at));
                 }
                 Err(err)
             }
@@ -521,6 +625,7 @@ impl PricingService {
         let body: HashMap<String, HashMap<String, serde_json::Value>> = self
             .http
             .get(url)
+            .timeout(FAST_UPSTREAM_TIMEOUT)
             .send()
             .await
             .map_err(|e| e.to_string())?
@@ -558,6 +663,7 @@ impl PricingService {
         let body: HashMap<String, HashMap<String, serde_json::Value>> = self
             .http
             .get(url)
+            .timeout(FAST_UPSTREAM_TIMEOUT)
             .send()
             .await
             .map_err(|e| e.to_string())?
@@ -573,6 +679,9 @@ impl PricingService {
             .ok_or_else(|| "missing coingecko price field".to_string())?;
         let s = raw.to_string();
         let dec = Decimal::from_str(s.trim_matches('"')).map_err(|e| e.to_string())?;
+        if dec <= Decimal::ZERO {
+            return Err(format!("non-positive coingecko rate: {dec}"));
+        }
         Ok(Some(dec))
     }
 }
@@ -661,7 +770,7 @@ mod tests {
             rates: fx_rates,
         });
 
-        let (rate, src) = svc.derive_via_usd_fx("USDT", "CNY").await.unwrap().unwrap();
+        let (rate, src, _ts) = svc.derive_via_usd_fx("USDT", "CNY").await.unwrap().unwrap();
         assert_eq!(rate, Decimal::from_str("7.25").unwrap());
         assert_eq!(src, "peg*fx");
 

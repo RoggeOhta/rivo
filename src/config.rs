@@ -2,7 +2,8 @@ use crate::domain::{AddressMode, AssetSpec, Chain, DomainError, Network, PayoutP
 use crate::security::WebhookSsrfPolicy;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -22,7 +23,7 @@ pub struct AppConfig {
     pub payouts: PayoutsConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct PayoutsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -37,6 +38,19 @@ pub struct PayoutsConfig {
     pub max_attempts: i64,
     #[serde(default)]
     pub policy: PayoutPolicy,
+}
+
+impl fmt::Debug for PayoutsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PayoutsConfig")
+            .field("enabled", &self.enabled)
+            .field("signer_key", &"[REDACTED]")
+            .field("signer_keys_count", &self.signer_keys.len())
+            .field("lease_ttl_secs", &self.lease_ttl_secs)
+            .field("max_attempts", &self.max_attempts)
+            .field("policy", &self.policy)
+            .finish()
+    }
 }
 
 impl Default for PayoutsConfig {
@@ -75,9 +89,20 @@ fn default_payout_max_attempts() -> i64 {
     5
 }
 
+/// Local authoritative asset specification enforced by the isolated `rivo signer`
+/// so a compromised gateway cannot spoof `asset`, `contract`, or `decimals` to bypass caps.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SignerAssetConfig {
+    pub chain: Chain,
+    pub symbol: String,
+    #[serde(default)]
+    pub contract: Option<String>,
+    pub decimals: u8,
+}
+
 /// Standalone configuration for the isolated `rivo signer` worker process.
 /// Deliberately separated from `AppConfig` so the public watch-only gateway never touches signing config or keys.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct SignerAppConfig {
     pub gateway_url: String,
     pub network: Network,
@@ -93,19 +118,54 @@ pub struct SignerAppConfig {
     pub lease_ttl_secs: i64,
     #[serde(default)]
     pub dry_run: bool,
-    /// Optional local JSONL file persisting the signer's rolling 24h spend ledger across restarts
+    /// Local JSONL file persisting the signer's rolling 24h spend ledger & payout_id dedup journal (required on mainnet)
     #[serde(default)]
     pub spend_log_path: Option<String>,
     /// Outbound HTTP User-Agent for gateway/RPC calls (defaults to neutral generic UA)
     #[serde(default = "default_http_user_agent")]
     pub http_user_agent: String,
+    /// Authoritative local token registry for ERC-20/TRC-20/SPL assets (native coins are built-in)
+    #[serde(default)]
+    pub assets: Vec<SignerAssetConfig>,
+    /// Allow signing assets that lack explicit `max_single_amount`/`max_daily_amount` policy caps (default: false / fail-closed)
+    #[serde(default)]
+    pub allow_uncapped_assets: bool,
+    /// Hard EVM gas fee ceiling in gwei (default: 300 gwei) to prevent malicious RPC fee drain
+    #[serde(default = "default_evm_max_fee_gwei")]
+    pub evm_max_fee_gwei: u64,
+    /// Hard EVM priority tip ceiling in gwei (default: 50 gwei)
+    #[serde(default = "default_evm_max_priority_fee_gwei")]
+    pub evm_max_priority_fee_gwei: u64,
+    /// Hard EVM gas limit ceiling (default: 250_000)
+    #[serde(default = "default_evm_max_gas_limit")]
+    pub evm_max_gas_limit: u64,
     #[serde(default)]
     pub policy: PayoutPolicy,
     #[serde(default)]
     pub rpc: SignerRpcConfig,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+impl fmt::Debug for SignerAppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignerAppConfig")
+            .field("gateway_url", &self.gateway_url)
+            .field("network", &self.network)
+            .field("signer_key", &"[REDACTED]")
+            .field("worker_id", &self.worker_id)
+            .field("dry_run", &self.dry_run)
+            .field("spend_log_path", &self.spend_log_path)
+            .field("assets", &self.assets)
+            .field("allow_uncapped_assets", &self.allow_uncapped_assets)
+            .field("evm_max_fee_gwei", &self.evm_max_fee_gwei)
+            .field("evm_max_priority_fee_gwei", &self.evm_max_priority_fee_gwei)
+            .field("evm_max_gas_limit", &self.evm_max_gas_limit)
+            .field("policy", &self.policy)
+            .field("rpc", &self.rpc)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
 pub struct SignerRpcConfig {
     #[serde(default)]
     pub eth: Vec<String>,
@@ -123,6 +183,31 @@ pub struct SignerRpcConfig {
     pub tron_api_key: String,
     #[serde(default)]
     pub sol: Vec<String>,
+}
+
+impl fmt::Debug for SignerRpcConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignerRpcConfig")
+            .field("eth", &self.eth)
+            .field("bsc", &self.bsc)
+            .field("base", &self.base)
+            .field("arbitrum", &self.arbitrum)
+            .field("polygon", &self.polygon)
+            .field("tron", &self.tron)
+            .field("tron_api_key", &"[REDACTED]")
+            .field("sol", &self.sol)
+            .finish()
+    }
+}
+
+fn default_evm_max_fee_gwei() -> u64 {
+    300
+}
+fn default_evm_max_priority_fee_gwei() -> u64 {
+    50
+}
+fn default_evm_max_gas_limit() -> u64 {
+    250_000
 }
 
 impl SignerRpcConfig {
@@ -177,21 +262,126 @@ impl SignerAppConfig {
                 "signer gateway_url must not be empty".into(),
             ));
         }
+        let parsed_gw = crate::security::parse_http_url(cfg.gateway_url.trim()).map_err(|e| {
+            DomainError::InvalidInput(format!("invalid signer gateway_url: {e}"))
+        })?;
         if cfg.signer_key.trim().is_empty() {
             return Err(DomainError::InvalidInput(
                 "signer_key (or RIVO_SIGNER_KEY env) must not be empty".into(),
             ));
         }
-        if cfg.network == Network::Mainnet
-            && (cfg.signer_key.starts_with("dev-") || cfg.signer_key.len() < 16)
-        {
-            return Err(DomainError::InvalidInput(
-                "mainnet signer refused to start: signer_key must be >= 16 chars and not dev-*"
-                    .into(),
-            ));
+        if cfg.network == Network::Mainnet {
+            if cfg.signer_key.starts_with("dev-") || cfg.signer_key.len() < 16 {
+                return Err(DomainError::InvalidInput(
+                    "mainnet signer refused to start: signer_key must be >= 16 chars and not dev-*"
+                        .into(),
+                ));
+            }
+            let gw_host = parsed_gw
+                .host_str()
+                .unwrap_or("")
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            let is_loopback = gw_host.eq_ignore_ascii_case("localhost")
+                || gw_host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if parsed_gw.scheme() != "https" && !is_loopback {
+                return Err(DomainError::InvalidInput(
+                    "mainnet signer refused to start: non-loopback gateway_url must use https://"
+                        .into(),
+                ));
+            }
+            if !cfg.dry_run
+                && cfg
+                    .spend_log_path
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                return Err(DomainError::InvalidInput(
+                    "mainnet signer refused to start: spend_log_path is required for durable 24h cap & payout_id deduplication".into(),
+                ));
+            }
+        }
+        let mut seen_signer_assets = HashSet::new();
+        for a in &cfg.assets {
+            let sym = a.symbol.trim().to_ascii_uppercase();
+            if sym.is_empty() || sym != a.symbol.trim() {
+                return Err(DomainError::InvalidInput(format!(
+                    "signer asset symbol for {} must be non-empty uppercase without whitespace: '{}'",
+                    a.chain, a.symbol
+                )));
+            }
+            if !seen_signer_assets.insert((a.chain, sym.clone())) {
+                return Err(DomainError::InvalidInput(format!(
+                    "duplicate signer [[assets]] entry for {}:{}",
+                    a.chain, sym
+                )));
+            }
+            if sym == a.chain.native_symbol() {
+                return Err(DomainError::InvalidInput(format!(
+                    "signer [[assets]] must not shadow built-in native coin {}:{} (remove it; native coins are built-in)",
+                    a.chain, sym
+                )));
+            }
+            if a.decimals > 28 {
+                return Err(DomainError::InvalidInput(format!(
+                    "signer asset {}:{} decimals {} exceeds max 28",
+                    a.chain, a.symbol, a.decimals
+                )));
+            }
+            let Some(ref contract) = a.contract else {
+                return Err(DomainError::InvalidInput(format!(
+                    "signer token {}:{} must specify a non-empty contract address (prevents native coin substitution)",
+                    a.chain, sym
+                )));
+            };
+            if !crate::domain::validate_chain_address(a.chain, contract) {
+                return Err(DomainError::InvalidInput(format!(
+                    "invalid signer asset contract for {}:{}: {contract}",
+                    a.chain, a.symbol
+                )));
+            }
         }
         cfg.policy.validate()?;
         Ok(cfg)
+    }
+
+    /// Authoritatively resolves a `(chain, symbol)` pair against local signer config + built-in native
+    /// asset specs so a compromised gateway cannot spoof `asset`, `contract`, or `decimals`.
+    pub fn resolve_local_asset(
+        &self,
+        chain: Chain,
+        symbol: &str,
+    ) -> Result<(Option<String>, u8), DomainError> {
+        let upper = symbol.trim().to_ascii_uppercase();
+        if let Some(a) = self
+            .assets
+            .iter()
+            .find(|a| a.chain == chain && a.symbol.trim().eq_ignore_ascii_case(&upper))
+        {
+            return Ok((a.contract.clone(), a.decimals));
+        }
+        // Built-in canonical native coins (no contract address)
+        if upper == chain.native_symbol() {
+            let native_decimals = if chain.is_evm() {
+                18
+            } else if chain == Chain::Tron {
+                6
+            } else if chain == Chain::Sol {
+                9
+            } else {
+                return Err(DomainError::InvalidInput(format!(
+                    "unsupported signer chain {chain}"
+                )));
+            };
+            return Ok((None, native_decimals));
+        }
+        Err(DomainError::InvalidInput(format!(
+            "asset {upper} on chain {chain} is not registered in local signer [[assets]] config"
+        )))
     }
 }
 
@@ -205,7 +395,7 @@ fn default_signer_confirm_secs() -> u64 {
     10
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ServerConfig {
     pub bind: String,
     pub network: Network,
@@ -271,6 +461,23 @@ pub struct ServerConfig {
     /// Outbound HTTP User-Agent for RPC, pricing, and webhook calls (defaults to neutral generic UA)
     #[serde(default = "default_http_user_agent")]
     pub http_user_agent: String,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("bind", &self.bind)
+            .field("network", &self.network)
+            .field("api_key", &"[REDACTED]")
+            .field("api_keys_count", &self.api_keys.len())
+            .field("admin_key", &"[REDACTED]")
+            .field("admin_keys_count", &self.admin_keys.len())
+            .field("webhook_secret", &"[REDACTED]")
+            .field("webhook_secrets_count", &self.webhook_secrets.len())
+            .field("db_path", &self.db_path)
+            .field("headless", &self.headless)
+            .finish()
+    }
 }
 
 impl ServerConfig {
@@ -463,7 +670,7 @@ fn default_http_user_agent() -> String {
     "Mozilla/5.0 (compatible)".into()
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct AlertsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -475,6 +682,18 @@ pub struct AlertsConfig {
     pub webhook_url: String,
     #[serde(default)]
     pub notify_on_paid: bool,
+}
+
+impl fmt::Debug for AlertsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlertsConfig")
+            .field("enabled", &self.enabled)
+            .field("telegram_bot_token", &"[REDACTED]")
+            .field("telegram_chat_id", &self.telegram_chat_id)
+            .field("webhook_url", &self.webhook_url)
+            .field("notify_on_paid", &self.notify_on_paid)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -560,7 +779,7 @@ fn default_eth_confs() -> u64 {
     6
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TronChainConfig {
     pub enabled: bool,
     pub api_urls: Vec<String>,
@@ -581,6 +800,19 @@ pub struct TronChainConfig {
     pub amount_suffix_step_atomic: Option<u64>,
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
+}
+
+impl fmt::Debug for TronChainConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TronChainConfig")
+            .field("enabled", &self.enabled)
+            .field("api_urls", &self.api_urls)
+            .field("api_key", &"[REDACTED]")
+            .field("confirmations", &self.confirmations)
+            .field("address_mode", &self.address_mode)
+            .field("treasury_address", &self.treasury_address)
+            .finish()
+    }
 }
 
 fn default_tron_confs() -> u64 {
@@ -618,7 +850,7 @@ fn default_pool_watermark() -> i64 {
     20
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct XmrChainConfig {
     pub enabled: bool,
     pub daemon_urls: Vec<String>,
@@ -632,8 +864,22 @@ pub struct XmrChainConfig {
     pub lookback_blocks: u64,
 }
 
+impl fmt::Debug for XmrChainConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("XmrChainConfig")
+            .field("enabled", &self.enabled)
+            .field("daemon_urls", &self.daemon_urls)
+            .field("public_spend_key", &self.public_spend_key)
+            .field("private_view_key", &"[REDACTED]")
+            .field("account_index", &self.account_index)
+            .field("confirmations", &self.confirmations)
+            .field("lookback_blocks", &self.lookback_blocks)
+            .finish()
+    }
+}
+
 fn default_xmr_confs() -> u64 {
-    2
+    10
 }
 fn default_xmr_lookback() -> u64 {
     60
@@ -653,7 +899,7 @@ pub struct SolTokenConfig {
     pub decimals: u8,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct EpayConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -672,6 +918,19 @@ pub struct EpayConfig {
     pub default_channel: Option<EpayChannelTarget>,
     #[serde(default)]
     pub channels: HashMap<String, EpayChannelTarget>,
+}
+
+impl fmt::Debug for EpayConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EpayConfig")
+            .field("enabled", &self.enabled)
+            .field("pid", &self.pid)
+            .field("key", &"[REDACTED]")
+            .field("fiat_currency", &self.fiat_currency)
+            .field("public_base_url", &self.public_base_url)
+            .field("use_checkout_session", &self.use_checkout_session)
+            .finish()
+    }
 }
 
 impl Default for EpayConfig {
@@ -785,6 +1044,26 @@ impl AppConfig {
                 "server.api_key and server.admin_key must not be empty".into(),
             ));
         }
+        if self.server.all_webhook_secrets().is_empty() {
+            return Err(DomainError::InvalidInput(
+                "server.webhook_secret (or server.webhook_secrets) must not be empty".into(),
+            ));
+        }
+        if self.server.tolerance_bps > 500 {
+            return Err(DomainError::InvalidInput(
+                "server.tolerance_bps must be <= 500 (5%)".into(),
+            ));
+        }
+        if self.watcher.grace_window_hours < 0 {
+            return Err(DomainError::InvalidInput(
+                "watcher.grace_window_hours must be >= 0".into(),
+            ));
+        }
+        if !self.alerts.webhook_url.trim().is_empty() {
+            crate::security::parse_http_url(self.alerts.webhook_url.trim()).map_err(|e| {
+                DomainError::InvalidInput(format!("invalid alerts.webhook_url: {e}"))
+            })?;
+        }
         let wh_prefix = self.server.webhook_header_prefix();
         if !wh_prefix
             .bytes()
@@ -895,12 +1174,23 @@ impl AppConfig {
                     )));
                 }
             }
+            if evm_cfg.confirmations == 0 {
+                return Err(DomainError::InvalidInput(format!(
+                    "chains.{chain}.confirmations must be >= 1"
+                )));
+            }
             if evm_cfg.log_chunk_size == Some(0) {
                 return Err(DomainError::InvalidInput(format!(
                     "chains.{chain}.log_chunk_size must be >= 1"
                 )));
             }
             for t in &evm_cfg.tokens {
+                if t.decimals > 28 {
+                    return Err(DomainError::InvalidInput(format!(
+                        "invalid {chain} token decimals for {}: {} (max 28)",
+                        t.symbol, t.decimals
+                    )));
+                }
                 if !crate::crypto::validate_eth_address(&t.contract) {
                     return Err(DomainError::InvalidInput(format!(
                         "invalid {chain} token contract for {}: {}",
@@ -910,6 +1200,11 @@ impl AppConfig {
             }
         }
         if self.chains.tron.enabled {
+            if self.chains.tron.confirmations == 0 {
+                return Err(DomainError::InvalidInput(
+                    "chains.tron.confirmations must be >= 1".into(),
+                ));
+            }
             if self.chains.tron.api_urls.is_empty() {
                 return Err(DomainError::InvalidInput(
                     "chains.tron.api_urls cannot be empty when enabled".into(),
@@ -952,6 +1247,12 @@ impl AppConfig {
                 }
             }
             for t in &self.chains.tron.tokens {
+                if t.decimals > 28 {
+                    return Err(DomainError::InvalidInput(format!(
+                        "invalid TRON token decimals for {}: {} (max 28)",
+                        t.symbol, t.decimals
+                    )));
+                }
                 if !crate::crypto::validate_tron_address(&t.contract) {
                     return Err(DomainError::InvalidInput(format!(
                         "invalid TRON token contract for {}: {}",
@@ -985,6 +1286,12 @@ impl AppConfig {
                 }
             }
             for t in &self.chains.sol.tokens {
+                if t.decimals > 28 {
+                    return Err(DomainError::InvalidInput(format!(
+                        "invalid SOL token decimals for {}: {} (max 28)",
+                        t.symbol, t.decimals
+                    )));
+                }
                 if !crate::crypto::validate_sol_address(&t.mint) {
                     return Err(DomainError::InvalidInput(format!(
                         "invalid SOL token mint for {}: {}",
@@ -994,6 +1301,11 @@ impl AppConfig {
             }
         }
         if self.chains.xmr.enabled {
+            if self.chains.xmr.confirmations == 0 {
+                return Err(DomainError::InvalidInput(
+                    "chains.xmr.confirmations must be >= 1".into(),
+                ));
+            }
             if self.chains.xmr.daemon_urls.is_empty() {
                 return Err(DomainError::InvalidInput(
                     "chains.xmr.daemon_urls cannot be empty when enabled".into(),
@@ -1065,16 +1377,71 @@ impl AppConfig {
                         .into(),
                 ));
             }
-            if self.payouts.enabled
-                && self
+            if self.payouts.enabled {
+                if self
                     .payouts
                     .all_signer_keys()
                     .iter()
                     .any(|k| k.starts_with("dev-") || k.len() < 16)
-            {
-                return Err(DomainError::InvalidInput(
-                    "mainnet refused to start: payouts.signer_key must be >= 16 chars and not default dev-*".into(),
-                ));
+                {
+                    return Err(DomainError::InvalidInput(
+                        "mainnet refused to start: payouts.signer_key must be >= 16 chars and not default dev-*".into(),
+                    ));
+                }
+                if (self.payouts.policy.max_single_amount.is_empty()
+                    || self.payouts.policy.max_daily_amount.is_empty())
+                    && !self.payouts.policy.require_allowlist
+                {
+                    return Err(DomainError::InvalidInput(
+                        "mainnet refused to start: payouts.enabled = true requires max_single_amount + max_daily_amount caps or require_allowlist = true".into(),
+                    ));
+                }
+            }
+            // Validate trusted_proxies entries (IP literals or CIDR subnets; never wildcard '*' on mainnet)
+            for proxy in &self.server.trusted_proxies {
+                let trimmed = proxy.trim();
+                if trimmed == "*" {
+                    return Err(DomainError::InvalidInput(
+                        "mainnet refused to start: server.trusted_proxies must not contain wildcard '*' (specify proxy IPs or CIDRs)".into(),
+                    ));
+                }
+                if !crate::security::is_valid_ip_or_cidr(trimmed) {
+                    return Err(DomainError::InvalidInput(format!(
+                        "invalid server.trusted_proxies entry: '{trimmed}' (expected IP address or CIDR like 10.0.0.0/8)"
+                    )));
+                }
+            }
+            // Enforce strict key separation across roles on mainnet (never reuse api_key / admin_key / webhook_secret / signer_key / epay.key)
+            let api_keys = self.server.all_api_keys();
+            let admin_keys = self.server.all_admin_keys();
+            let wh_secrets = self.server.all_webhook_secrets();
+            let signer_keys = if self.payouts.enabled {
+                self.payouts.all_signer_keys()
+            } else {
+                Vec::new()
+            };
+            let epay_keys = if self.epay.enabled && !self.epay.key.trim().is_empty() {
+                vec![self.epay.key.trim().to_string()]
+            } else {
+                Vec::new()
+            };
+            let role_sets: [(&str, &[String]); 5] = [
+                ("api_key", &api_keys),
+                ("admin_key", &admin_keys),
+                ("webhook_secret", &wh_secrets),
+                ("signer_key", &signer_keys),
+                ("epay.key", &epay_keys),
+            ];
+            for i in 0..role_sets.len() {
+                for j in (i + 1)..role_sets.len() {
+                    let set_i: HashSet<&str> = role_sets[i].1.iter().map(String::as_str).collect();
+                    if role_sets[j].1.iter().any(|k| set_i.contains(k.as_str())) {
+                        return Err(DomainError::InvalidInput(format!(
+                            "mainnet refused to start: {} and {} must not reuse the same secret",
+                            role_sets[i].0, role_sets[j].0
+                        )));
+                    }
+                }
             }
             for (chain, evm_cfg) in self.chains.evm_configs() {
                 if evm_cfg.enabled && evm_cfg.xpub.trim() == SAMPLE_XPUB {
@@ -1293,6 +1660,27 @@ impl AppConfig {
 
         Ok(AddressMode::Derived)
     }
+
+    pub fn amount_suffix_step_for(&self, chain: Chain, decimals: u8) -> u128 {
+        let configured = if let Some((_, evm)) = self
+            .chains
+            .evm_configs()
+            .into_iter()
+            .find(|(c, _)| *c == chain)
+        {
+            evm.amount_suffix_step_atomic
+        } else if chain == Chain::Tron {
+            self.chains.tron.amount_suffix_step_atomic
+        } else if chain == Chain::Sol {
+            self.chains.sol.amount_suffix_step_atomic
+        } else {
+            None
+        };
+        configured
+            .map(u128::from)
+            .unwrap_or_else(|| default_amount_suffix_step(decimals))
+            .max(1)
+    }
 }
 
 /// Default suffix increment step for `TreasuryAmount` unique-amount allocation:
@@ -1329,5 +1717,40 @@ mod tests {
         cfg.chains.eth.log_chunk_size = Some(0);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("log_chunk_size"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn rejects_empty_webhook_secret_excessive_tolerance_and_key_reuse_on_mainnet() {
+        let raw = include_str!("../config.testnet.toml");
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        cfg.server.webhook_secret.clear();
+        cfg.server.webhook_secrets.clear();
+        assert!(cfg.validate().unwrap_err().to_string().contains("webhook_secret"));
+
+        let mut cfg2: AppConfig = toml::from_str(raw).unwrap();
+        cfg2.server.tolerance_bps = 10_000;
+        assert!(cfg2.validate().unwrap_err().to_string().contains("tolerance_bps"));
+
+        let mut cfg3: AppConfig = toml::from_str(raw).unwrap();
+        cfg3.server.network = Network::Mainnet;
+        cfg3.server.allow_private_webhooks = Some(false);
+        cfg3.server.api_key = "prod_shared_secret_value_123456".into();
+        cfg3.server.admin_key = "prod_shared_secret_value_123456".into();
+        cfg3.server.webhook_secret = "whsec_unique_prod_secret_123456".into();
+        cfg3.payouts.enabled = false;
+        cfg3.epay.enabled = false;
+        cfg3.chains.eth.enabled = false;
+        cfg3.chains.bsc.enabled = false;
+        cfg3.chains.base.enabled = false;
+        cfg3.chains.arbitrum.enabled = false;
+        cfg3.chains.polygon.enabled = false;
+        cfg3.chains.tron.enabled = false;
+        cfg3.chains.sol.enabled = false;
+        cfg3.chains.xmr.enabled = false;
+        let err3 = cfg3.validate().unwrap_err().to_string();
+        assert!(
+            err3.contains("must not reuse the same secret"),
+            "unexpected mainnet err: {err3}"
+        );
     }
 }

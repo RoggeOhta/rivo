@@ -91,7 +91,26 @@ pub fn validate_eth_address(addr: &str) -> bool {
     let Some(stripped) = addr.strip_prefix("0x").or_else(|| addr.strip_prefix("0X")) else {
         return false;
     };
-    stripped.len() == 40 && stripped.chars().all(|c| c.is_ascii_hexdigit())
+    if stripped.len() != 40 || !stripped.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    // Reject the EVM zero burn address
+    if stripped.bytes().all(|b| b == b'0') {
+        return false;
+    }
+    // Enforce EIP-55 checksum whenever mixed-case hex is provided (prevents silent typo fund burns)
+    let has_upper = stripped.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = stripped.bytes().any(|b| b.is_ascii_lowercase());
+    if has_upper && has_lower {
+        let Ok(raw) = hex::decode(stripped) else {
+            return false;
+        };
+        let Ok(bytes) = <[u8; 20]>::try_from(raw) else {
+            return false;
+        };
+        return to_eip55_checksum(&bytes) == format!("0x{stripped}");
+    }
+    true
 }
 
 pub fn validate_tron_address(addr: &str) -> bool {
@@ -99,7 +118,7 @@ pub fn validate_tron_address(addr: &str) -> bool {
         return false;
     }
     match bs58::decode(addr).with_check(None).into_vec() {
-        Ok(bytes) => bytes.len() == 21 && bytes[0] == 0x41,
+        Ok(bytes) => bytes.len() == 21 && bytes[0] == 0x41 && bytes[1..].iter().any(|&b| b != 0),
         Err(_) => false,
     }
 }
@@ -107,6 +126,14 @@ pub fn validate_tron_address(addr: &str) -> bool {
 pub fn validate_sol_address(addr: &str) -> bool {
     match bs58::decode(addr).into_vec() {
         Ok(bytes) => bytes.len() == 32,
+        Err(_) => false,
+    }
+}
+
+/// Strict Solana destination validator for payouts & sweeps: rejects the all-zero System Program burn address.
+pub fn validate_sol_payout_address(addr: &str) -> bool {
+    match bs58::decode(addr).into_vec() {
+        Ok(bytes) => bytes.len() == 32 && bytes.iter().any(|&b| b != 0),
         Err(_) => false,
     }
 }

@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::warn;
@@ -20,6 +20,7 @@ use tracing::warn;
 const MAX_SOL_TX_CACHE: usize = 2048;
 const MAX_SOL_TREASURY_PAGES: usize = 5;
 const MAX_SOL_DERIVED_PAGES: usize = 2;
+pub(crate) const SOL_MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 
 type FinalizedTxCache = HashMap<(String, String), Option<ObservedTransfer>>;
 
@@ -29,6 +30,8 @@ pub struct SolAdapter {
     http: Client,
     /// Cache parsed finalized signature results so underpaid invoices don't waste RPC quota repeating getTransaction every poll
     finalized_cache: Arc<RwLock<FinalizedTxCache>>,
+    /// Per-URL verified genesis cache so wrong-network RPC endpoints are rejected fail-closed
+    verified_urls: Arc<RwLock<HashSet<String>>>,
 }
 
 impl SolAdapter {
@@ -38,12 +41,58 @@ impl SolAdapter {
             cfg,
             http,
             finalized_cache: Arc::new(RwLock::new(HashMap::new())),
+            verified_urls: Arc::new(RwLock::new(HashSet::new())),
         }
+    }
+
+    async fn verify_endpoint_network(&self, url: &str) -> Result<(), String> {
+        if self.verified_urls.read().await.contains(url) {
+            return Ok(());
+        }
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getGenesisHash",
+            "params": [],
+        });
+        let resp = self
+            .http
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        let parsed: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let genesis = parsed
+            .get("result")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "getGenesisHash missing string result".to_string())?;
+        let ok = match self.network {
+            Network::Mainnet => genesis == SOL_MAINNET_GENESIS,
+            Network::Testnet => !genesis.is_empty() && genesis != SOL_MAINNET_GENESIS,
+        };
+        if !ok {
+            return Err(format!(
+                "Solana RPC genesis hash mismatch for network {}: got {genesis}",
+                self.network
+            ));
+        }
+        self.verified_urls.write().await.insert(url.to_string());
+        Ok(())
     }
 
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, ChainError> {
         let mut last_err = String::new();
         for (i, url) in self.cfg.rpc_urls.iter().enumerate() {
+            if let Err(e) = self.verify_endpoint_network(url).await {
+                last_err = e;
+                if i + 1 < self.cfg.rpc_urls.len() {
+                    warn!(chain = "sol", method, url, error = %last_err, "sol rpc network check failed, failing over");
+                }
+                continue;
+            }
             let body = json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -52,12 +101,18 @@ impl SolAdapter {
             });
             match self.http.post(url).json(&body).send().await {
                 Ok(resp) => match resp.error_for_status() {
-                    Ok(ok) => match ok.json::<SolRpcResp>().await {
+                    Ok(ok) => match ok.json::<Value>().await {
                         Ok(parsed) => {
-                            if let Some(err) = parsed.error {
-                                last_err = format!("sol rpc {}: {}", err.code, err.message);
-                            } else if let Some(result) = parsed.result {
-                                return Ok(result);
+                            if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
+                                let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                                let msg = err_obj
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown sol rpc error");
+                                last_err = format!("sol rpc {code}: {msg}");
+                            } else if let Some(result) = parsed.get("result") {
+                                // Properly preserves `"result": null` (e.g. unindexed getTransaction slot) instead of aborting the whole chain scan
+                                return Ok(result.clone());
                             } else {
                                 last_err = "empty sol rpc result".into();
                             }
@@ -120,18 +175,6 @@ impl SolAdapter {
         }
         Ok(all)
     }
-}
-
-#[derive(Deserialize)]
-struct SolRpcResp {
-    result: Option<Value>,
-    error: Option<SolRpcErr>,
-}
-
-#[derive(Deserialize)]
-struct SolRpcErr {
-    code: i64,
-    message: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -390,6 +433,7 @@ impl ChainAdapter for SolAdapter {
                         block_hash: None,
                         confirmations: if is_finalized { 1 } else { 0 },
                         is_confirmed: is_finalized,
+                        stealth_key: None,
                     })
                 } else {
                     None
@@ -422,11 +466,12 @@ impl ChainAdapter for SolAdapter {
         invoice: &Invoice,
         tx_hash: &str,
     ) -> Result<Vec<ObservedTransfer>, ChainError> {
+        let tx_sig = tx_hash.trim();
         let tx_val = self
             .rpc_call(
                 "getTransaction",
                 json!([
-                    tx_hash,
+                    tx_sig,
                     {
                         "encoding": "jsonParsed",
                         "commitment": "finalized",
@@ -440,25 +485,50 @@ impl ChainAdapter for SolAdapter {
                 "Solana transaction not found or not yet finalized".into(),
             ));
         }
+        // Guard BOTH shared-treasury modes (`TreasuryAmount` and `SolMode::Reference`) against
+        // historical pre-invoice deposits to the shared treasury address.
+        if invoice.address_mode == AddressMode::TreasuryAmount
+            || invoice.sol_mode == Some(SolMode::Reference)
+        {
+            let Some(bt) = tx_val.get("blockTime").and_then(Value::as_i64) else {
+                return Err(ChainError::Permanent(
+                    "Solana transaction missing blockTime for shared-treasury verification".into(),
+                ));
+            };
+            let skew = if invoice.address_mode == AddressMode::TreasuryAmount {
+                5
+            } else {
+                30
+            };
+            if bt < invoice.created_at - skew {
+                return Err(ChainError::Permanent(
+                    "Solana transaction predates this shared-treasury invoice".into(),
+                ));
+            }
+        }
         let credited = extract_sol_credit(
             &tx_val,
             &invoice.deposit_address,
             invoice.contract.as_deref(),
         );
-        if credited == 0 {
+        if credited == 0
+            || (invoice.address_mode == AddressMode::TreasuryAmount
+                && credited != invoice.expected_atomic.0)
+        {
             return Err(ChainError::Permanent(
-                "Solana transaction does not credit this invoice's recipient/mint".into(),
+                "Solana transaction does not credit this invoice's recipient/mint/amount".into(),
             ));
         }
         let slot = tx_val.get("slot").and_then(Value::as_u64).unwrap_or(0) as i64;
         Ok(vec![ObservedTransfer {
-            tx_hash: tx_hash.to_string(),
+            tx_hash: tx_sig.to_string(),
             output_index: 0,
             amount: AtomicAmount(credited),
             block_height: Some(slot),
             block_hash: None,
             confirmations: 1,
             is_confirmed: true,
+            stealth_key: None,
         }])
     }
 
@@ -486,6 +556,35 @@ impl ChainAdapter for SolAdapter {
 }
 
 /// Extract the exact net atomic credit to a recipient from Solana jsonParsed pre/post balances (supports both native SOL and SPL tokens)
+/// Builds the complete ordered Solana account key list for both legacy and v0 (ALT) transactions:
+/// static `/transaction/message/accountKeys` followed by `/meta/loadedAddresses/writable` and `readonly`.
+fn collect_all_sol_account_keys<'a>(tx: &'a Value, meta: &'a Value) -> Vec<&'a str> {
+    let mut keys = Vec::new();
+    if let Some(static_keys) = tx
+        .pointer("/transaction/message/accountKeys")
+        .and_then(Value::as_array)
+    {
+        for k in static_keys {
+            if let Some(s) = k.as_str().or_else(|| k.get("pubkey").and_then(Value::as_str)) {
+                keys.push(s);
+            }
+        }
+    }
+    for ptr in [
+        "/loadedAddresses/writable",
+        "/loadedAddresses/readonly",
+    ] {
+        if let Some(arr) = meta.pointer(ptr).and_then(Value::as_array) {
+            for k in arr {
+                if let Some(s) = k.as_str().or_else(|| k.get("pubkey").and_then(Value::as_str)) {
+                    keys.push(s);
+                }
+            }
+        }
+    }
+    keys
+}
+
 fn extract_sol_credit(tx: &Value, recipient_owner: &str, mint: Option<&str>) -> u128 {
     let Some(meta) = tx.get("meta") else {
         return 0;
@@ -494,19 +593,11 @@ fn extract_sol_credit(tx: &Value, recipient_owner: &str, mint: Option<&str>) -> 
         return 0;
     }
 
+    let all_keys = collect_all_sol_account_keys(tx, meta);
+
     match mint {
         None => {
-            let Some(keys) = tx
-                .pointer("/transaction/message/accountKeys")
-                .and_then(Value::as_array)
-            else {
-                return 0;
-            };
-            let idx = keys.iter().position(|k| {
-                k.as_str() == Some(recipient_owner)
-                    || k.get("pubkey").and_then(Value::as_str) == Some(recipient_owner)
-            });
-            let Some(i) = idx else {
+            let Some(i) = all_keys.iter().position(|k| *k == recipient_owner) else {
                 return 0;
             };
             let pre = meta
@@ -520,6 +611,14 @@ fn extract_sol_credit(tx: &Value, recipient_owner: &str, mint: Option<&str>) -> 
             u128::from(post.saturating_sub(pre))
         }
         Some(mint_addr) => {
+            const CLASSIC_SPL_TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+            // Fail-closed: canonical ATA derivation MUST succeed and accountIndex MUST resolve to it
+            let Ok(expected_ata) = derive_solana_ata(recipient_owner, mint_addr) else {
+                return 0;
+            };
+            if all_keys.is_empty() {
+                return 0;
+            }
             let pre_list = meta
                 .get("preTokenBalances")
                 .and_then(Value::as_array)
@@ -535,8 +634,23 @@ fn extract_sol_credit(tx: &Value, recipient_owner: &str, mint: Option<&str>) -> 
                 entries
                     .iter()
                     .filter(|e| {
-                        e.get("mint").and_then(Value::as_str) == Some(mint_addr)
-                            && e.get("owner").and_then(Value::as_str) == Some(recipient_owner)
+                        if e.get("mint").and_then(Value::as_str) != Some(mint_addr)
+                            || e.get("owner").and_then(Value::as_str) != Some(recipient_owner)
+                        {
+                            return false;
+                        }
+                        if let Some(pid) = e.get("programId").and_then(Value::as_str)
+                            && pid != CLASSIC_SPL_TOKEN_PROGRAM
+                        {
+                            return false;
+                        }
+                        let Some(acct_idx) = e.get("accountIndex").and_then(Value::as_u64) else {
+                            return false;
+                        };
+                        let Some(&acct_pubkey) = all_keys.get(acct_idx as usize) else {
+                            return false;
+                        };
+                        acct_pubkey == expected_ata
                     })
                     .filter_map(|e| {
                         e.pointer("/uiTokenAmount/amount")
@@ -576,20 +690,63 @@ mod tests {
             1_000_000_000
         );
 
+        let owner = "11111111111111111111111111111112";
+        let mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        let canonical_ata = derive_solana_ata(owner, mint).unwrap();
         let spl_tx = json!({
+            "transaction": { "message": { "accountKeys": ["Sender111", canonical_ata] } },
             "meta": {
                 "err": null,
                 "preTokenBalances": [
-                    { "owner": "Treasury111", "mint": "UsdcMint", "uiTokenAmount": { "amount": "5000000" } }
+                    { "accountIndex": 1, "owner": owner, "mint": mint, "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "uiTokenAmount": { "amount": "5000000" } }
                 ],
                 "postTokenBalances": [
-                    { "owner": "Treasury111", "mint": "UsdcMint", "uiTokenAmount": { "amount": "15500000" } }
+                    { "accountIndex": 1, "owner": owner, "mint": mint, "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "uiTokenAmount": { "amount": "15500000" } }
+                ]
+            }
+        });
+        assert_eq!(extract_sol_credit(&spl_tx, owner, Some(mint)), 10_500_000);
+
+        // v0 transaction with Address Lookup Table (ALT): non-ATA auxiliary token account MUST be rejected (0 credit),
+        // while canonical ATA loaded via ALT MUST be accepted!
+        let alt_non_ata_tx = json!({
+            "transaction": { "message": { "accountKeys": ["Sender111"] } },
+            "meta": {
+                "err": null,
+                "loadedAddresses": {
+                    "writable": ["So11111111111111111111111111111111111111112"],
+                    "readonly": []
+                },
+                "preTokenBalances": [],
+                "postTokenBalances": [
+                    { "accountIndex": 1, "owner": owner, "mint": mint, "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "uiTokenAmount": { "amount": "9999999" } }
                 ]
             }
         });
         assert_eq!(
-            extract_sol_credit(&spl_tx, "Treasury111", Some("UsdcMint")),
-            10_500_000
+            extract_sol_credit(&alt_non_ata_tx, owner, Some(mint)),
+            0,
+            "ALT-loaded non-ATA token account must be rejected fail-closed"
+        );
+
+        let alt_canonical_ata_tx = json!({
+            "transaction": { "message": { "accountKeys": ["Sender111"] } },
+            "meta": {
+                "err": null,
+                "loadedAddresses": {
+                    "writable": [canonical_ata],
+                    "readonly": []
+                },
+                "preTokenBalances": [],
+                "postTokenBalances": [
+                    { "accountIndex": 1, "owner": owner, "mint": mint, "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "uiTokenAmount": { "amount": "7500000" } }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_sol_credit(&alt_canonical_ata_tx, owner, Some(mint)),
+            7_500_000,
+            "ALT-loaded canonical ATA must be credited accurately"
         );
     }
 
@@ -600,6 +757,9 @@ mod tests {
         let app = Router::new().route(
             "/",
             post(|Json(body): Json<Value>| async move {
+                if body.get("method").and_then(Value::as_str) == Some("getGenesisHash") {
+                    return Json(json!({ "jsonrpc": "2.0", "id": 1, "result": SOL_MAINNET_GENESIS }));
+                }
                 let before = body
                     .pointer("/params/1/before")
                     .and_then(Value::as_str)

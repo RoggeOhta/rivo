@@ -51,3 +51,18 @@ polygon = ["https://rpc-amoy.polygon.technology"]
 tron = ["https://nile.trongrid.io"]
 tron_api_key = ""
 sol = ["https://api.devnet.solana.com"]
+
+# Local authoritative token registry verified independently by the signer
+# (Native assets ETH/BNB/POL/TRX/SOL are recognized automatically; list every ERC-20/TRC-20/SPL
+# token this signer is authorized to pay out so a compromised gateway cannot spoof asset/contract/decimals.)
+# [[assets]]
+# chain = "eth"
+# symbol = "USDT"
+# contract = "0x..."
+# decimals = 6
+#
+# [[assets]]
+# chain = "tron"
+# symbol = "USDT"
+# contract = "TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf"
+# decimals = 6

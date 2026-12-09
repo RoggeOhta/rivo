@@ -9,8 +9,10 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use tokio::sync::RwLock;
 use tracing::warn;
 
 const ERC20_TRANSFER_TOPIC: &str =
@@ -27,6 +29,7 @@ pub struct EvmAdapter {
     configured_log_chunk: u64,
     effective_log_chunk: AtomicU64,
     last_chunk_shrink_ts: AtomicI64,
+    verified_urls: Arc<RwLock<HashSet<String>>>,
 }
 
 impl EvmAdapter {
@@ -40,6 +43,7 @@ impl EvmAdapter {
             configured_log_chunk: initial_chunk,
             effective_log_chunk: AtomicU64::new(initial_chunk),
             last_chunk_shrink_ts: AtomicI64::new(0),
+            verified_urls: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
@@ -57,24 +61,73 @@ impl EvmAdapter {
         eff
     }
 
-    fn default_block_timing(&self) -> (u64, u64) {
-        let (def_secs, def_max) = match self.chain {
-            Chain::Eth => (12, 7_500),
-            Chain::Bsc => (3, 12_000),
-            Chain::Base => (2, 16_000),
-            Chain::Polygon => (2, 16_000),
-            Chain::Arbitrum => (1, 20_000),
-            _ => (12, 7_500),
+    fn default_block_timing_ms(&self) -> (u64, u64) {
+        let (def_ms, def_max) = match self.chain {
+            Chain::Eth => (12_000, 7_500),
+            Chain::Bsc => (1_000, 36_000),
+            Chain::Base => (2_000, 16_000),
+            Chain::Polygon => (2_000, 16_000),
+            Chain::Arbitrum => (250, 60_000),
+            _ => (12_000, 7_500),
         };
         (
-            self.cfg.block_time_secs.unwrap_or(def_secs).max(1),
+            self.cfg
+                .block_time_secs
+                .map(|s| s.saturating_mul(1_000))
+                .unwrap_or(def_ms)
+                .max(100),
             self.cfg.max_lookback_blocks.unwrap_or(def_max).max(64),
         )
+    }
+
+    async fn verify_endpoint_chain_id(&self, url: &str) -> Result<(), String> {
+        if self.verified_urls.read().await.contains(url) {
+            return Ok(());
+        }
+        let Some(expected) = self.chain.evm_chain_id(self.network) else {
+            return Err(format!("unsupported EVM chain {}", self.chain));
+        };
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_chainId",
+            "params": [],
+        });
+        let resp = self
+            .http
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?;
+        let parsed: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let hex_id = parsed
+            .get("result")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "eth_chainId missing hex string result".to_string())?;
+        let got = parse_hex_u64(hex_id).map_err(|e| e.to_string())?;
+        if got != expected {
+            return Err(format!(
+                "EVM RPC chainId mismatch for {} {}: expected {expected}, got {got}",
+                self.chain, self.network
+            ));
+        }
+        self.verified_urls.write().await.insert(url.to_string());
+        Ok(())
     }
 
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, ChainError> {
         let mut last_err = String::new();
         for (i, url) in self.cfg.rpc_urls.iter().enumerate() {
+            if let Err(e) = self.verify_endpoint_chain_id(url).await {
+                last_err = e;
+                if i + 1 < self.cfg.rpc_urls.len() {
+                    warn!(chain = %self.chain, method, url, error = %last_err, "evm rpc chainId check failed, failing over");
+                }
+                continue;
+            }
             let body = json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -83,12 +136,18 @@ impl EvmAdapter {
             });
             match self.http.post(url).json(&body).send().await {
                 Ok(resp) => match resp.error_for_status() {
-                    Ok(ok) => match ok.json::<RpcResponse>().await {
+                    Ok(ok) => match ok.json::<Value>().await {
                         Ok(parsed) => {
-                            if let Some(err) = parsed.error {
-                                last_err = format!("rpc error {}: {}", err.code, err.message);
-                            } else if let Some(result) = parsed.result {
-                                return Ok(result);
+                            if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
+                                let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                                let msg = err_obj
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown rpc error");
+                                last_err = format!("rpc error {code}: {msg}");
+                            } else if let Some(result) = parsed.get("result") {
+                                // Properly preserves `"result": null` (e.g. unmined receipt) instead of treating it as RPC failure
+                                return Ok(result.clone());
                             } else {
                                 last_err = "empty rpc result".into();
                             }
@@ -181,20 +240,10 @@ impl EvmAdapter {
 }
 
 #[derive(Deserialize)]
-struct RpcResponse {
-    result: Option<Value>,
-    error: Option<RpcError>,
-}
-
-#[derive(Deserialize)]
-struct RpcError {
-    code: i64,
-    message: String,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EthLog {
+    #[serde(default)]
+    address: Option<String>,
     transaction_hash: String,
     log_index: String,
     block_number: String,
@@ -343,9 +392,9 @@ impl ChainAdapter for EvmAdapter {
                 continue;
             }
 
-            let (block_secs, max_lookback) = self.default_block_timing();
-            let age_secs = now_ts.saturating_sub(oldest_created).max(0) as u64;
-            let needed_blocks = ((age_secs / block_secs) + 20).clamp(64, max_lookback);
+            let (block_ms, max_lookback) = self.default_block_timing_ms();
+            let age_ms = (now_ts.saturating_sub(oldest_created).max(0) as u64).saturating_mul(1_000);
+            let needed_blocks = ((age_ms / block_ms) + 20).clamp(64, max_lookback);
             let scan_start = tip.saturating_sub(needed_blocks);
             let mut block_ts_cache: HashMap<u64, i64> = HashMap::new();
 
@@ -360,7 +409,18 @@ impl ChainAdapter for EvmAdapter {
                         .await?;
 
                     for log in logs {
-                        if log.removed || log.topics.len() < 3 {
+                        // Defense-in-depth: independently re-verify contract address, topic count (3), and Transfer topic0
+                        if log.removed || log.topics.len() != 3 {
+                            continue;
+                        }
+                        if !log.topics[0].eq_ignore_ascii_case(ERC20_TRANSFER_TOPIC) {
+                            continue;
+                        }
+                        if !log
+                            .address
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(&contract))
+                        {
                             continue;
                         }
                         let to_topic = log.topics[2].to_ascii_lowercase();
@@ -371,9 +431,16 @@ impl ChainAdapter for EvmAdapter {
                         if amount == 0 {
                             continue;
                         }
-                        let block_num = parse_hex_u64(&log.block_number).unwrap_or(tip);
-                        let confs = tip.saturating_sub(block_num) + 1;
+                        let Ok(block_num) = parse_hex_u64(&log.block_number) else {
+                            continue;
+                        };
+                        let confs = if tip >= block_num {
+                            tip - block_num + 1
+                        } else {
+                            0
+                        };
                         let log_idx = parse_hex_u64(&log.log_index).unwrap_or(0) as i64;
+                        let canon_hash = log.transaction_hash.to_ascii_lowercase();
 
                         for inv in candidates {
                             // TreasuryAmount shares one cold address across concurrent orders -> match strictly on unique exact atomic amount AND block timestamp >= invoice creation
@@ -397,13 +464,14 @@ impl ChainAdapter for EvmAdapter {
                                 .entry(inv.id.clone())
                                 .or_default()
                                 .push(ObservedTransfer {
-                                    tx_hash: log.transaction_hash.clone(),
+                                    tx_hash: canon_hash.clone(),
                                     output_index: log_idx,
                                     amount: AtomicAmount(amount),
                                     block_height: Some(block_num as i64),
                                     block_hash: log.block_hash.clone(),
                                     confirmations: confs,
                                     is_confirmed: confs >= inv.required_confirmations,
+                                    stealth_key: None,
                                 });
                         }
                     }
@@ -460,6 +528,7 @@ impl ChainAdapter for EvmAdapter {
                     block_hash: None,
                     confirmations: confs,
                     is_confirmed,
+                    stealth_key: None,
                 });
         }
 
@@ -471,8 +540,22 @@ impl ChainAdapter for EvmAdapter {
         invoice: &Invoice,
         tx_hash: &str,
     ) -> Result<Vec<ObservedTransfer>, ChainError> {
+        let stripped = tx_hash
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| tx_hash.trim().strip_prefix("0X"))
+            .ok_or_else(|| {
+                ChainError::Permanent("invalid EVM tx_hash: must start with 0x".into())
+            })?;
+        if stripped.len() != 64 || !stripped.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(ChainError::Permanent(
+                "invalid EVM tx_hash: expected 64 hex chars".into(),
+            ));
+        }
+        let canon_hash = format!("0x{}", stripped.to_ascii_lowercase());
+
         let receipt = self
-            .rpc_call("eth_getTransactionReceipt", json!([tx_hash]))
+            .rpc_call("eth_getTransactionReceipt", json!([&canon_hash]))
             .await?;
         if receipt.is_null() {
             return Err(ChainError::Permanent(
@@ -492,12 +575,25 @@ impl ChainAdapter for EvmAdapter {
             .and_then(Value::as_str)
             .map(parse_hex_u64)
             .transpose()?
-            .unwrap_or(tip);
+            .ok_or_else(|| ChainError::Transient("receipt missing blockNumber".into()))?;
         let blk_hash = receipt
             .get("blockHash")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
-        let confs = tip.saturating_sub(blk_num) + 1;
+        let confs = if tip >= blk_num {
+            tip - blk_num + 1
+        } else {
+            0
+        };
+
+        if invoice.address_mode == AddressMode::TreasuryAmount {
+            let blk_ts = self.block_timestamp(blk_num).await?;
+            if blk_ts < invoice.created_at - 5 {
+                return Err(ChainError::Permanent(
+                    "transaction predates this treasury_amount invoice".into(),
+                ));
+            }
+        }
 
         let mut matched = Vec::new();
         if let Some(contract) = &invoice.contract {
@@ -520,10 +616,10 @@ impl ChainAdapter for EvmAdapter {
                 let Ok(log) = serde_json::from_value::<EthLog>(raw_log) else {
                     continue;
                 };
-                if log.removed || log.topics.len() < 3 {
+                if log.removed || log.topics.len() != 3 {
                     continue;
                 }
-                if log.topics[0].to_ascii_lowercase() != ERC20_TRANSFER_TOPIC
+                if !log.topics[0].eq_ignore_ascii_case(ERC20_TRANSFER_TOPIC)
                     || log.topics[2].to_ascii_lowercase() != expected_topic
                 {
                     continue;
@@ -532,41 +628,68 @@ impl ChainAdapter for EvmAdapter {
                 if amount == 0 {
                     continue;
                 }
+                if invoice.address_mode == AddressMode::TreasuryAmount
+                    && amount != invoice.expected_atomic.0
+                {
+                    continue;
+                }
                 let log_idx = parse_hex_u64(&log.log_index).unwrap_or(0) as i64;
                 matched.push(ObservedTransfer {
-                    tx_hash: tx_hash.to_string(),
+                    tx_hash: canon_hash.clone(),
                     output_index: log_idx,
                     amount: AtomicAmount(amount),
                     block_height: Some(blk_num as i64),
                     block_hash: blk_hash.clone(),
                     confirmations: confs,
                     is_confirmed: confs >= invoice.required_confirmations,
+                    stealth_key: None,
                 });
             }
         } else {
             let tx = self
-                .rpc_call("eth_getTransactionByHash", json!([tx_hash]))
+                .rpc_call("eth_getTransactionByHash", json!([&canon_hash]))
                 .await?;
             let to_ok = tx
                 .get("to")
                 .and_then(Value::as_str)
                 .is_some_and(|t| t.eq_ignore_ascii_case(&invoice.deposit_address));
             if to_ok {
-                let amount = tx
+                let tx_value = tx
                     .get("value")
                     .and_then(Value::as_str)
                     .map(parse_hex_u128)
                     .transpose()?
                     .unwrap_or(0);
-                if amount > 0 {
+                if tx_value > 0 {
+                    // Use the SAME synthetic `{chain}_balance:{addr_lc}` key as `check_invoices` (re-reading
+                    // canonical on-chain balance) so reconciling a native EVM tx can NEVER 2x double-count
+                    // alongside the watcher's balance snapshot row.
+                    let latest_bal = self.balance_at(&invoice.watch_address, "latest").await?;
+                    let safe_block =
+                        tip.saturating_sub(invoice.required_confirmations.saturating_sub(1));
+                    let safe_tag = format!("0x{safe_block:x}");
+                    let confirmed_bal = self.balance_at(&invoice.watch_address, &safe_tag).await?;
+                    let (bal_amount, bal_confs, bal_confirmed) = if confirmed_bal > 0 {
+                        (confirmed_bal, invoice.required_confirmations, true)
+                    } else if latest_bal > 0 {
+                        // confirmed_bal == 0 means current balance arrived after safe_block and is NOT confirmed yet
+                        (latest_bal, 1, invoice.required_confirmations <= 1)
+                    } else {
+                        (tx_value, confs, confs >= invoice.required_confirmations)
+                    };
                     matched.push(ObservedTransfer {
-                        tx_hash: tx_hash.to_string(),
+                        tx_hash: format!(
+                            "{}_balance:{}",
+                            self.chain.as_str(),
+                            invoice.watch_address.to_ascii_lowercase()
+                        ),
                         output_index: 0,
-                        amount: AtomicAmount(amount),
+                        amount: AtomicAmount(bal_amount),
                         block_height: Some(blk_num as i64),
                         block_hash: blk_hash,
-                        confirmations: confs,
-                        is_confirmed: confs >= invoice.required_confirmations,
+                        confirmations: bal_confs,
+                        is_confirmed: bal_confirmed,
+                        stealth_key: None,
                     });
                 }
             }
@@ -671,6 +794,9 @@ mod tests {
         let app = Router::new().route(
             "/",
             post(|Json(body): Json<Value>| async move {
+                if body.get("method").and_then(Value::as_str) == Some("eth_chainId") {
+                    return Json(json!({ "jsonrpc": "2.0", "id": 1, "result": "0x1" }));
+                }
                 let from = parse_hex_u64(
                     body.pointer("/params/0/fromBlock")
                         .and_then(Value::as_str)

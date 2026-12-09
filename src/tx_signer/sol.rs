@@ -5,7 +5,6 @@ use crate::tx_signer::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use reqwest::Client;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::warn;
 
@@ -252,6 +251,8 @@ pub async fn sign_and_broadcast_sol(
 ) -> Result<SignedTxReceipt, SignerError> {
     let from_address = sol_address_from_key(authority_key);
     let fee_payer_address = sol_address_from_key(fee_payer_key);
+    let verified_urls = verify_sol_rpc_urls_network(http, rpc_urls, intent.network).await?;
+    let rpc_urls = verified_urls.as_slice();
     if intent.amount_atomic.0 == 0 {
         return Err(SignerError::Permanent(
             "Solana transfer amount must be > 0".into(),
@@ -448,9 +449,18 @@ pub async fn sign_and_broadcast_sol(
     .await
     {
         Ok(sent) => {
-            let rpc_sig = sent.as_str().map(ToOwned::to_owned).unwrap_or(sig_b58);
+            // ALWAYS trust locally computed cryptographic Ed25519 signature `sig_b58`
+            if let Some(rpc_sig) = sent.as_str()
+                && rpc_sig != sig_b58
+            {
+                warn!(
+                    local_sig = %sig_b58,
+                    rpc_sig = %rpc_sig,
+                    "Solana RPC returned mismatched signature; keeping locally computed cryptographic signature"
+                );
+            }
             Ok(SignedTxReceipt {
-                tx_hash: rpc_sig,
+                tx_hash: sig_b58,
                 from_address,
                 raw_tx: tx_b64,
                 estimated_fee_atomic: Some(AtomicAmount(estimated_fee)),
@@ -468,10 +478,7 @@ pub async fn sign_and_broadcast_sol(
                     broadcasted: true,
                 });
             }
-            if matches!(err, SignerError::Permanent(_)) {
-                return Err(err);
-            }
-            // Ambiguous network/timeout error during Solana sendTransaction: probe signature status once; NEVER auto-retry with a fresh blockhash!
+            // Probe signature status on-chain BEFORE accepting Permanent failure (guards multi-RPC failover where node 0 mined it)
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             if let Ok(raw_st) = sol_rpc_call(
                 http,
@@ -491,6 +498,9 @@ pub async fn sign_and_broadcast_sol(
                     estimated_fee_atomic: Some(AtomicAmount(estimated_fee)),
                     broadcasted: true,
                 });
+            }
+            if matches!(err, SignerError::Permanent(_)) {
+                return Err(err);
             }
             Err(SignerError::BroadcastUncertain {
                 tx_hash: sig_b58,
@@ -551,16 +561,65 @@ pub async fn check_sol_tx_confirmation(
     })
 }
 
-#[derive(Deserialize)]
-struct SolRpcResp {
-    result: Option<Value>,
-    error: Option<SolRpcErr>,
-}
+pub async fn verify_sol_rpc_urls_network(
+    http: &Client,
+    rpc_urls: &[String],
+    network: crate::domain::Network,
+) -> Result<Vec<String>, SignerError> {
+    if rpc_urls.is_empty() {
+        return Err(SignerError::Permanent(
+            "no Solana RPC URLs configured".into(),
+        ));
+    }
+    static VERIFIED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, bool)>>> =
+        std::sync::OnceLock::new();
+    let cache = VERIFIED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let want_mainnet = network == crate::domain::Network::Mainnet;
 
-#[derive(Deserialize)]
-struct SolRpcErr {
-    code: i64,
-    message: String,
+    let mut verified_urls = Vec::new();
+    let mut last_transient = String::new();
+    for url in rpc_urls {
+        if cache
+            .lock()
+            .map(|c| c.contains(&(url.clone(), want_mainnet)))
+            .unwrap_or(false)
+        {
+            verified_urls.push(url.clone());
+            continue;
+        }
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "getGenesisHash", "params": [] });
+        match http.post(url).json(&body).send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok) => match ok.json::<Value>().await {
+                    Ok(parsed) => {
+                        let Some(genesis) = parsed.get("result").and_then(Value::as_str) else {
+                            last_transient = format!("getGenesisHash missing string result on {url}");
+                            continue;
+                        };
+                        let is_mainnet = genesis == crate::chains::sol::SOL_MAINNET_GENESIS;
+                        if want_mainnet != is_mainnet || genesis.is_empty() {
+                            return Err(SignerError::Permanent(format!(
+                                "Solana RPC genesis hash mismatch on {url} for network {network}: got {genesis}"
+                            )));
+                        }
+                        if let Ok(mut c) = cache.lock() {
+                            c.insert((url.clone(), want_mainnet));
+                        }
+                        verified_urls.push(url.clone());
+                    }
+                    Err(e) => last_transient = e.to_string(),
+                },
+                Err(e) => last_transient = e.to_string(),
+            },
+            Err(e) => last_transient = e.to_string(),
+        }
+    }
+    if verified_urls.is_empty() {
+        return Err(SignerError::Transient(format!(
+            "failed to verify Solana getGenesisHash on any RPC endpoint: {last_transient}"
+        )));
+    }
+    Ok(verified_urls)
 }
 
 async fn sol_rpc_call(
@@ -584,18 +643,25 @@ async fn sol_rpc_call(
         });
         match http.post(url).json(&body).send().await {
             Ok(resp) => match resp.error_for_status() {
-                Ok(ok) => match ok.json::<SolRpcResp>().await {
+                Ok(ok) => match ok.json::<Value>().await {
                     Ok(parsed) => {
-                        if let Some(err) = parsed.error {
-                            last_err = format!("sol rpc {}: {}", err.code, err.message);
-                            if err.message.contains("could not find account")
+                        if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
+                            let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                            let msg = err_obj
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown sol rpc error");
+                            last_err = format!("sol rpc {code}: {msg}");
+                            let msg_lc = msg.to_ascii_lowercase();
+                            if msg_lc.contains("could not find account")
                                 || (method == "sendTransaction"
-                                    && err.message.contains("Simulation failed"))
+                                    && i == 0
+                                    && msg_lc.contains("simulation failed"))
                             {
                                 return Err(SignerError::Permanent(last_err));
                             }
-                        } else if let Some(result) = parsed.result {
-                            return Ok(result);
+                        } else if let Some(result) = parsed.get("result") {
+                            return Ok(result.clone());
                         } else {
                             last_err = "empty sol rpc result".into();
                         }

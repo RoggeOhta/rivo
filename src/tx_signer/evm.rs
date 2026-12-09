@@ -5,7 +5,6 @@ use crate::tx_signer::{
 };
 use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
 use reqwest::Client;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tiny_keccak::{Hasher, Keccak};
 use tracing::warn;
@@ -177,13 +176,71 @@ pub async fn get_erc20_balance(
         ]),
     )
     .await?;
-    parse_hex_u128(val.as_str().unwrap_or_default())
+    let s = val.as_str().unwrap_or_default().trim();
+    if s.eq_ignore_ascii_case("0x") || s.is_empty() {
+        return Ok(0);
+    }
+    parse_hex_u128(s)
 }
 
-/// Estimate current EIP-1559 fees `(max_priority_fee_per_gas, max_fee_per_gas)` from RPC.
+/// Hard safety ceilings on EIP-1559 fee parameters to prevent a malicious or misconfigured RPC
+/// from draining the hot wallet via outrageous priority tips or gas limits.
+#[derive(Debug, Clone, Copy)]
+pub struct EvmFeeBounds {
+    pub max_fee_per_gas_wei: u128,
+    pub max_priority_fee_per_gas_wei: u128,
+    pub max_gas_limit: u64,
+}
+
+impl Default for EvmFeeBounds {
+    fn default() -> Self {
+        Self {
+            max_fee_per_gas_wei: 300_000_000_000,         // 300 gwei
+            max_priority_fee_per_gas_wei: 50_000_000_000, // 50 gwei
+            max_gas_limit: 250_000,
+        }
+    }
+}
+
+fn evm_nonce_floor_map() -> &'static std::sync::Mutex<std::collections::HashMap<(crate::domain::Chain, String), u64>> {
+    static NONCES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(crate::domain::Chain, String), u64>>,
+    > = std::sync::OnceLock::new();
+    NONCES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_evm_nonce_used(chain: crate::domain::Chain, from_addr: &str, used_nonce: u64) {
+    let mut map = evm_nonce_floor_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = (chain, from_addr.to_ascii_lowercase());
+    let next = used_nonce.saturating_add(1);
+    map.entry(key)
+        .and_modify(|cur| *cur = (*cur).max(next))
+        .or_insert(next);
+}
+
+fn apply_evm_nonce_floor(chain: crate::domain::Chain, from_addr: &str, rpc_nonce: u64) -> u64 {
+    let map = evm_nonce_floor_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = (chain, from_addr.to_ascii_lowercase());
+    map.get(&key).copied().map_or(rpc_nonce, |floor| rpc_nonce.max(floor))
+}
+
+/// Estimate current EIP-1559 fees `(max_priority_fee_per_gas, max_fee_per_gas)` from RPC,
+/// clamped against `EvmFeeBounds::default()` to prevent malicious RPC fee drains.
 pub async fn estimate_eip1559_fees(
     http: &Client,
     rpc_urls: &[String],
+) -> Result<(u128, u128), SignerError> {
+    estimate_eip1559_fees_bounded(http, rpc_urls, EvmFeeBounds::default()).await
+}
+
+pub async fn estimate_eip1559_fees_bounded(
+    http: &Client,
+    rpc_urls: &[String],
+    bounds: EvmFeeBounds,
 ) -> Result<(u128, u128), SignerError> {
     let gas_price_v = evm_rpc_call(http, rpc_urls, "eth_gasPrice", json!([])).await?;
     let gas_price = parse_hex_u128(gas_price_v.as_str().unwrap_or_default())?;
@@ -192,6 +249,12 @@ pub async fn estimate_eip1559_fees(
         Ok(v) => parse_hex_u128(v.as_str().unwrap_or_default()).unwrap_or(1_500_000_000),
         Err(_) => (gas_price / 10).max(100_000_000),
     };
+    if priority > bounds.max_priority_fee_per_gas_wei {
+        return Err(SignerError::Permanent(format!(
+            "RPC maxPriorityFeePerGas ({priority} wei) exceeds hard safety cap ({} wei)",
+            bounds.max_priority_fee_per_gas_wei
+        )));
+    }
     // Provide a natural wallet-like buffer (1.25x–1.45x) above current gasPrice
     let fee_mult: u128 = rand::Rng::gen_range(&mut rand::thread_rng(), 125u128..=145u128);
     let max_fee = gas_price
@@ -199,6 +262,12 @@ pub async fn estimate_eip1559_fees(
         .checked_div(100)
         .unwrap_or(gas_price)
         .max(priority.saturating_add(gas_price));
+    if max_fee > bounds.max_fee_per_gas_wei {
+        return Err(SignerError::Permanent(format!(
+            "RPC maxFeePerGas ({max_fee} wei) exceeds hard safety cap ({} wei)",
+            bounds.max_fee_per_gas_wei
+        )));
+    }
     Ok((priority.min(max_fee), max_fee.max(1)))
 }
 
@@ -210,19 +279,41 @@ pub async fn sign_and_broadcast_evm(
     key: &SecretKeyBytes,
     dry_run: bool,
 ) -> Result<SignedTxReceipt, SignerError> {
+    sign_and_broadcast_evm_with_bounds(
+        http,
+        rpc_urls,
+        intent,
+        key,
+        dry_run,
+        EvmFeeBounds::default(),
+    )
+    .await
+}
+
+pub async fn sign_and_broadcast_evm_with_bounds(
+    http: &Client,
+    rpc_urls: &[String],
+    intent: &TransferIntent,
+    key: &SecretKeyBytes,
+    dry_run: bool,
+    bounds: EvmFeeBounds,
+) -> Result<SignedTxReceipt, SignerError> {
     let expected_chain_id = intent
         .chain
         .evm_chain_id(intent.network)
         .ok_or_else(|| SignerError::Permanent(format!("not an EVM chain: {}", intent.chain)))?;
 
-    let rpc_chain_id_v = evm_rpc_call(http, rpc_urls, "eth_chainId", json!([])).await?;
-    let rpc_chain_id = parse_hex_u64(rpc_chain_id_v.as_str().unwrap_or_default())?;
-    if rpc_chain_id != expected_chain_id {
-        return Err(SignerError::Permanent(format!(
-            "RPC chainId mismatch: expected {} ({} {}), got {}",
-            expected_chain_id, intent.chain, intent.network, rpc_chain_id
-        )));
-    }
+    // Verify eth_chainId on EVERY reachable configured RPC endpoint and retain ONLY verified URLs
+    // so a transient probe error on a wrong-chain backup can never be used on failover.
+    let verified_urls = verify_evm_rpc_urls_chain_id(
+        http,
+        rpc_urls,
+        expected_chain_id,
+        intent.chain,
+        intent.network,
+    )
+    .await?;
+    let rpc_urls = verified_urls.as_slice();
 
     let from_address = evm_address_from_key(key)?;
     if intent.amount_atomic.0 == 0 {
@@ -264,9 +355,10 @@ pub async fn sign_and_broadcast_evm(
         json!([from_address, "pending"]),
     )
     .await?;
-    let nonce = parse_hex_u64(nonce_v.as_str().unwrap_or_default())?;
+    let rpc_nonce = parse_hex_u64(nonce_v.as_str().unwrap_or_default())?;
+    let nonce = apply_evm_nonce_floor(intent.chain, &from_address, rpc_nonce);
 
-    let (max_priority_fee, max_fee) = estimate_eip1559_fees(http, rpc_urls).await?;
+    let (max_priority_fee, max_fee) = estimate_eip1559_fees_bounded(http, rpc_urls, bounds).await?;
 
     let mut estimate_obj = json!({
         "from": from_address,
@@ -292,6 +384,12 @@ pub async fn sign_and_broadcast_evm(
             Err(_) => default_gas.max(21_000),
         }
     };
+    if gas_limit > bounds.max_gas_limit {
+        return Err(SignerError::Permanent(format!(
+            "estimated gas_limit ({gas_limit}) exceeds hard safety cap ({})",
+            bounds.max_gas_limit
+        )));
+    }
 
     let max_gas_cost = max_fee.saturating_mul(u128::from(gas_limit));
     let native_bal = get_native_balance(http, rpc_urls, &from_address).await?;
@@ -327,12 +425,19 @@ pub async fn sign_and_broadcast_evm(
 
     match evm_rpc_call(http, rpc_urls, "eth_sendRawTransaction", json!([raw_tx])).await {
         Ok(sent) => {
-            let rpc_tx_hash = sent
-                .as_str()
-                .map(ToOwned::to_owned)
-                .unwrap_or(local_tx_hash);
+            // ALWAYS trust locally computed cryptographic `local_tx_hash` (never overwrite with untrusted RPC response)
+            if let Some(rpc_hash) = sent.as_str()
+                && !rpc_hash.eq_ignore_ascii_case(&local_tx_hash)
+            {
+                warn!(
+                    local_tx_hash = %local_tx_hash,
+                    rpc_tx_hash = %rpc_hash,
+                    "EVM RPC returned mismatched tx hash; keeping locally computed cryptographic hash"
+                );
+            }
+            record_evm_nonce_used(intent.chain, &from_address, nonce);
             Ok(SignedTxReceipt {
-                tx_hash: rpc_tx_hash,
+                tx_hash: local_tx_hash,
                 from_address,
                 raw_tx,
                 estimated_fee_atomic: Some(AtomicAmount(max_gas_cost)),
@@ -343,6 +448,28 @@ pub async fn sign_and_broadcast_evm(
             let lower = err.to_string().to_ascii_lowercase();
             // If RPC failover reports the tx is already known in mempool, broadcast succeeded!
             if lower.contains("already known") || lower.contains("known transaction") {
+                record_evm_nonce_used(intent.chain, &from_address, nonce);
+                return Ok(SignedTxReceipt {
+                    tx_hash: local_tx_hash,
+                    from_address,
+                    raw_tx,
+                    estimated_fee_atomic: Some(AtomicAmount(max_gas_cost)),
+                    broadcasted: true,
+                });
+            }
+            // Probe chain/mempool for `local_tx_hash` BEFORE accepting even a Permanent error
+            // (a fast chain may have mined the tx on rpc_urls[0] before failover hit rpc_urls[1]!)
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if let Ok(tx_obj) = evm_rpc_call(
+                http,
+                rpc_urls,
+                "eth_getTransactionByHash",
+                json!([local_tx_hash]),
+            )
+            .await
+                && !tx_obj.is_null()
+            {
+                record_evm_nonce_used(intent.chain, &from_address, nonce);
                 return Ok(SignedTxReceipt {
                     tx_hash: local_tx_hash,
                     from_address,
@@ -354,25 +481,10 @@ pub async fn sign_and_broadcast_evm(
             if matches!(err, SignerError::Permanent(_)) {
                 return Err(err);
             }
-            // Ambiguous network/timeout error during broadcast: check mempool/chain once before declaring BroadcastUncertain (NEVER auto-retry!)
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            if let Ok(tx_obj) = evm_rpc_call(
-                http,
-                rpc_urls,
-                "eth_getTransactionByHash",
-                json!([local_tx_hash]),
-            )
-            .await
-                && !tx_obj.is_null()
-            {
-                return Ok(SignedTxReceipt {
-                    tx_hash: local_tx_hash,
-                    from_address,
-                    raw_tx,
-                    estimated_fee_atomic: Some(AtomicAmount(max_gas_cost)),
-                    broadcasted: true,
-                });
-            }
+            // Do NOT advance the local nonce floor on BroadcastUncertain: if the RPC failed before
+            // transmission, advancing the floor would wedge all future payouts in the queued txpool.
+            // `eth_getTransactionCount("pending")` will naturally advance if the tx DID enter the mempool,
+            // and `LocalSpendLedger` blocks re-signing the same `payout_id`.
             Err(SignerError::BroadcastUncertain {
                 tx_hash: local_tx_hash,
                 message: err.to_string(),
@@ -440,7 +552,11 @@ pub async fn check_evm_tx_confirmation(
     let blk_num = parse_hex_u64(blk_hex)?;
     let tip_v = evm_rpc_call(http, rpc_urls, "eth_blockNumber", json!([])).await?;
     let tip = parse_hex_u64(tip_v.as_str().unwrap_or_default())?;
-    let confs = tip.saturating_sub(blk_num) + 1;
+    let confs = if tip >= blk_num {
+        tip - blk_num + 1
+    } else {
+        0
+    };
 
     Ok(TxConfirmation {
         confirmed: confs >= required_confirmations.max(1),
@@ -450,16 +566,72 @@ pub async fn check_evm_tx_confirmation(
     })
 }
 
-#[derive(Deserialize)]
-struct RpcResp {
-    result: Option<Value>,
-    error: Option<RpcErr>,
-}
+pub async fn verify_evm_rpc_urls_chain_id(
+    http: &Client,
+    rpc_urls: &[String],
+    expected_chain_id: u64,
+    chain: crate::domain::Chain,
+    network: crate::domain::Network,
+) -> Result<Vec<String>, SignerError> {
+    if rpc_urls.is_empty() {
+        return Err(SignerError::Permanent(format!(
+            "no EVM RPC URLs configured for {chain}"
+        )));
+    }
+    static VERIFIED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, u64)>>> =
+        std::sync::OnceLock::new();
+    let cache = VERIFIED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-#[derive(Deserialize)]
-struct RpcErr {
-    code: i64,
-    message: String,
+    let mut verified_urls = Vec::new();
+    let mut last_transient = String::new();
+    for url in rpc_urls {
+        if cache
+            .lock()
+            .map(|c| c.contains(&(url.clone(), expected_chain_id)))
+            .unwrap_or(false)
+        {
+            verified_urls.push(url.clone());
+            continue;
+        }
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": [] });
+        match http.post(url).json(&body).send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok) => match ok.json::<Value>().await {
+                    Ok(parsed) => {
+                        let Some(hex_id) = parsed.get("result").and_then(Value::as_str) else {
+                            last_transient = format!("eth_chainId missing result on {url}");
+                            continue;
+                        };
+                        let got = match parse_hex_u64(hex_id) {
+                            Ok(id) => id,
+                            Err(e) => {
+                                last_transient = format!("invalid eth_chainId on {url}: {e}");
+                                continue;
+                            }
+                        };
+                        if got != expected_chain_id {
+                            return Err(SignerError::Permanent(format!(
+                                "RPC chainId mismatch on {url}: expected {expected_chain_id} ({chain} {network}), got {got}"
+                            )));
+                        }
+                        if let Ok(mut c) = cache.lock() {
+                            c.insert((url.clone(), expected_chain_id));
+                        }
+                        verified_urls.push(url.clone());
+                    }
+                    Err(e) => last_transient = e.to_string(),
+                },
+                Err(e) => last_transient = e.to_string(),
+            },
+            Err(e) => last_transient = e.to_string(),
+        }
+    }
+    if verified_urls.is_empty() {
+        return Err(SignerError::Transient(format!(
+            "failed to verify eth_chainId on any EVM RPC endpoint: {last_transient}"
+        )));
+    }
+    Ok(verified_urls)
 }
 
 async fn evm_rpc_call(
@@ -483,13 +655,21 @@ async fn evm_rpc_call(
         });
         match http.post(url).json(&body).send().await {
             Ok(resp) => match resp.error_for_status() {
-                Ok(ok) => match ok.json::<RpcResp>().await {
+                Ok(ok) => match ok.json::<Value>().await {
                     Ok(parsed) => {
-                        if let Some(err) = parsed.error {
-                            // Nonce / insufficient funds / execution reverted errors are permanent on estimate & broadcast
-                            last_err = format!("rpc error {}: {}", err.code, err.message);
-                            let lower = err.message.to_ascii_lowercase();
-                            if (method == "eth_sendRawTransaction" || method == "eth_estimateGas")
+                        if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
+                            let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                            let msg = err_obj
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown rpc error");
+                            last_err = format!("rpc error {code}: {msg}");
+                            let lower = msg.to_ascii_lowercase();
+                            // Only classify broadcast errors as Permanent on the FIRST endpoint (`i == 0`);
+                            // on failover (`i > 0`), `rpc_urls[0]` may have already mined the tx!
+                            let can_be_permanent =
+                                method == "eth_estimateGas" || (method == "eth_sendRawTransaction" && i == 0);
+                            if can_be_permanent
                                 && (lower.contains("insufficient funds")
                                     || lower.contains("nonce too low")
                                     || lower.contains("intrinsic gas")
@@ -498,8 +678,8 @@ async fn evm_rpc_call(
                             {
                                 return Err(SignerError::Permanent(last_err));
                             }
-                        } else if let Some(result) = parsed.result {
-                            return Ok(result);
+                        } else if let Some(result) = parsed.get("result") {
+                            return Ok(result.clone());
                         } else {
                             last_err = "empty rpc result".into();
                         }
@@ -597,32 +777,32 @@ fn keccak256(data: &[u8]) -> [u8; 32] {
 }
 
 fn parse_hex_u64(s: &str) -> Result<u64, SignerError> {
-    let clean = s
-        .trim()
+    let trimmed = s.trim();
+    let clean = trimmed
         .strip_prefix("0x")
-        .or_else(|| s.trim().strip_prefix("0X"))
-        .unwrap_or(s.trim());
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
     if clean.is_empty() {
-        return Ok(0);
+        return Err(SignerError::Transient("empty hex u64 from RPC".into()));
     }
     u64::from_str_radix(clean, 16)
         .map_err(|e| SignerError::Transient(format!("invalid hex u64 {s}: {e}")))
 }
 
 fn parse_hex_u128(s: &str) -> Result<u128, SignerError> {
-    let clean = s
-        .trim()
+    let trimmed = s.trim();
+    let clean = trimmed
         .strip_prefix("0x")
-        .or_else(|| s.trim().strip_prefix("0X"))
-        .unwrap_or(s.trim());
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
     if clean.is_empty() {
+        return Err(SignerError::Transient("empty hex u128 from RPC".into()));
+    }
+    let no_zeros = clean.trim_start_matches('0');
+    if no_zeros.is_empty() {
         return Ok(0);
     }
-    let trimmed = clean.trim_start_matches('0');
-    if trimmed.is_empty() {
-        return Ok(0);
-    }
-    u128::from_str_radix(trimmed, 16)
+    u128::from_str_radix(no_zeros, 16)
         .map_err(|e| SignerError::Transient(format!("invalid hex u128 {s}: {e}")))
 }
 

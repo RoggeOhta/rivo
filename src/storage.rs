@@ -2,15 +2,51 @@ use crate::domain::{
     AddressMode, AtomicAmount, Chain, CheckoutSession, DomainError, Invoice, InvoiceEvaluation,
     InvoiceStatus, Network, ObservedTransfer, PaymentRecord, PaymentStatus, Payout, PayoutKind,
     PayoutPolicy, PayoutStatus, PayoutWebhookEventType, PolicyApprovalOutcome, SolMode,
-    WebhookEventType, evaluate_payout_policy,
+    WebhookEventType, evaluate_payout_policy_dual_decimal,
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
+use tracing::warn;
 use uuid::Uuid;
+
+/// Canonicalizes a transaction hash per chain to prevent case-sensitivity deduplication bypasses
+/// in SQLite's binary-collated `UNIQUE(chain, network, tx_hash, output_index)` constraint.
+pub fn canonicalize_tx_hash(chain: Chain, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("sim_") || trimmed.starts_with("manual_") {
+        return trimmed.to_string();
+    }
+    if chain.is_evm() {
+        if let Some(rest) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            return format!("0x{}", rest.to_ascii_lowercase());
+        }
+        // Normalize unprefixed 64-hex EVM transaction hashes to canonical 0x-prefixed lowercase
+        if !trimmed.contains("_balance:")
+            && trimmed.len() == 64
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return format!("0x{}", trimmed.to_ascii_lowercase());
+        }
+        return trimmed.to_ascii_lowercase();
+    }
+    if matches!(chain, Chain::Tron | Chain::Xmr) {
+        let stripped = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        return stripped.to_ascii_lowercase();
+    }
+    // Solana Base58 signatures are case-sensitive
+    trimmed.to_string()
+}
 
 #[derive(Clone)]
 pub struct Storage {
@@ -94,6 +130,11 @@ impl Storage {
             && !parent.as_os_str().is_empty()
         {
             let _ = std::fs::create_dir_all(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
 
         let opts = SqliteConnectOptions::from_str(if db_path == ":memory:" {
@@ -103,7 +144,7 @@ impl Storage {
         })?
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
+        .synchronous(SqliteSynchronous::Full)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5));
 
@@ -114,14 +155,27 @@ impl Storage {
 
         run_migrations(&pool).await?;
 
+        #[cfg(unix)]
+        if db_path != ":memory:" {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["", "-wal", "-shm"] {
+                let p = format!("{db_path}{suffix}");
+                if Path::new(&p).exists() {
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+
         Ok(Self { pool })
     }
 
     pub async fn find_invoice_by_idempotency(
         &self,
+        network: Network,
         key: &str,
     ) -> Result<Option<Invoice>, sqlx::Error> {
-        let row = sqlx::query("SELECT * FROM invoices WHERE idempotency_key = ?")
+        let row = sqlx::query("SELECT * FROM invoices WHERE network = ? AND idempotency_key = ?")
+            .bind(network.as_str())
             .bind(key)
             .fetch_optional(&self.pool)
             .await?;
@@ -226,6 +280,7 @@ impl Storage {
     }
 
     /// Query exception candidates directly in SQLite so high volumes of normal paid/expired orders never push older exceptions out of the queue.
+    /// Uses exact unsigned base-10 numeric `>` comparison so normal tolerance-settled invoices (`confirmed < expected`) never blind the queue.
     pub async fn list_exception_invoices(
         &self,
         network: Network,
@@ -238,7 +293,13 @@ impl Storage {
                  WHERE network = ?
                    AND (
                        status IN ('underpaid', 'late_paid')
-                       OR (confirmed_atomic != '0' AND confirmed_atomic != expected_atomic)
+                       OR (
+                           confirmed_atomic != '0'
+                           AND (
+                               LENGTH(confirmed_atomic) > LENGTH(expected_atomic)
+                               OR (LENGTH(confirmed_atomic) = LENGTH(expected_atomic) AND confirmed_atomic > expected_atomic)
+                           )
+                       )
                    )
                  ORDER BY updated_at DESC
                  LIMIT ?",
@@ -254,7 +315,13 @@ impl Storage {
                    AND resolved_at IS NULL
                    AND (
                        status IN ('underpaid', 'late_paid')
-                       OR (confirmed_atomic != '0' AND confirmed_atomic != expected_atomic)
+                       OR (
+                           confirmed_atomic != '0'
+                           AND (
+                               LENGTH(confirmed_atomic) > LENGTH(expected_atomic)
+                               OR (LENGTH(confirmed_atomic) = LENGTH(expected_atomic) AND confirmed_atomic > expected_atomic)
+                           )
+                       )
                    )
                  ORDER BY updated_at DESC
                  LIMIT ?",
@@ -265,6 +332,17 @@ impl Storage {
             .await?
         };
         rows.into_iter().map(row_to_invoice).collect()
+    }
+
+    /// Release a claimed Solana pool address if `insert_invoice` subsequently fails (prevents pool exhaustion on race/retry)
+    pub async fn release_sol_pool_address(&self, invoice_id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE sol_address_pool SET assigned_invoice_id = NULL WHERE assigned_invoice_id = ?",
+        )
+        .bind(invoice_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Atomically claim one offline pre-generated Solana derived-mode public-key address (single UPDATE RETURNING, prevents double claims)
@@ -358,74 +436,68 @@ impl Storage {
         now_ts: i64,
         lock_until: i64,
     ) -> Result<Option<AtomicAmount>, sqlx::Error> {
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        // Hold the unique amount lock for 5 minutes past `watch_until` so a late payment arriving
+        // right before `watch_until` (while grace polling runs every ~120s) can never be hijacked
+        // by a newly issued invoice reusing the exact same amount.
+        const TREASURY_LOCK_COOLDOWN_SECS: i64 = 300;
+        let effective_lock_until = lock_until.saturating_add(TREASURY_LOCK_COOLDOWN_SECS);
 
-        let result: Result<Option<AtomicAmount>, sqlx::Error> = async {
-            sqlx::query("DELETE FROM treasury_amount_locks WHERE expires_at < ?")
-                .bind(now_ts)
-                .execute(&mut *conn)
-                .await?;
+        // Use managed `sqlx::Transaction` so cancellation, panic, or commit errors always ROLLBACK
+        // cleanly instead of returning a connection holding SQLite's global write lock to the pool.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-            let existing_rows = sqlx::query(
-                "SELECT expected_atomic FROM treasury_amount_locks
-                 WHERE network = ? AND chain = ? AND asset = ? AND deposit_address = ?",
-            )
-            .bind(network.as_str())
-            .bind(chain.as_str())
-            .bind(asset)
-            .bind(deposit_address)
-            .fetch_all(&mut *conn)
+        sqlx::query("DELETE FROM treasury_amount_locks WHERE expires_at < ?")
+            .bind(now_ts)
+            .execute(&mut *tx)
             .await?;
 
-            let mut used = std::collections::HashSet::with_capacity(existing_rows.len());
-            for row in existing_rows {
-                let s: String = row.try_get("expected_atomic")?;
-                used.insert(s);
-            }
+        let existing_rows = sqlx::query(
+            "SELECT expected_atomic FROM treasury_amount_locks
+             WHERE network = ? AND chain = ? AND asset = ? AND deposit_address = ?",
+        )
+        .bind(network.as_str())
+        .bind(chain.as_str())
+        .bind(asset)
+        .bind(deposit_address)
+        .fetch_all(&mut *tx)
+        .await?;
 
-            let step = step_atomic.max(1);
-            let mut chosen: Option<AtomicAmount> = None;
-            for slot in 0u128..500u128 {
-                let Some(cand) = base_atomic.0.checked_add(slot.saturating_mul(step)) else {
-                    break;
-                };
-                let cand_str = cand.to_string();
-                if !used.contains(&cand_str) {
-                    sqlx::query(
-                        "INSERT INTO treasury_amount_locks (
-                            network, chain, asset, deposit_address, expected_atomic,
-                            invoice_id, expires_at, created_at
-                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    )
-                    .bind(network.as_str())
-                    .bind(chain.as_str())
-                    .bind(asset)
-                    .bind(deposit_address)
-                    .bind(&cand_str)
-                    .bind(invoice_id)
-                    .bind(lock_until)
-                    .bind(now_ts)
-                    .execute(&mut *conn)
-                    .await?;
-                    chosen = Some(AtomicAmount(cand));
-                    break;
-                }
-            }
-            Ok(chosen)
+        let mut used = std::collections::HashSet::with_capacity(existing_rows.len());
+        for row in existing_rows {
+            let s: String = row.try_get("expected_atomic")?;
+            used.insert(s);
         }
-        .await;
 
-        match result {
-            Ok(val) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
-                Ok(val)
-            }
-            Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(e)
+        let step = step_atomic.max(1);
+        let mut chosen: Option<AtomicAmount> = None;
+        for slot in 0u128..500u128 {
+            let Some(cand) = base_atomic.0.checked_add(slot.saturating_mul(step)) else {
+                break;
+            };
+            let cand_str = cand.to_string();
+            if !used.contains(&cand_str) {
+                sqlx::query(
+                    "INSERT INTO treasury_amount_locks (
+                        network, chain, asset, deposit_address, expected_atomic,
+                        invoice_id, expires_at, created_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(network.as_str())
+                .bind(chain.as_str())
+                .bind(asset)
+                .bind(deposit_address)
+                .bind(&cand_str)
+                .bind(invoice_id)
+                .bind(effective_lock_until)
+                .bind(now_ts)
+                .execute(&mut *tx)
+                .await?;
+                chosen = Some(AtomicAmount(cand));
+                break;
             }
         }
+        tx.commit().await?;
+        Ok(chosen)
     }
 
     pub async fn release_treasury_amount_lock(&self, invoice_id: &str) -> Result<(), sqlx::Error> {
@@ -450,13 +522,13 @@ impl Storage {
                 fiat_currency, fiat_amount, locked_rate, expected_atomic, received_atomic, confirmed_atomic,
                 deposit_address, watch_address, payment_ref, payment_uri, sol_mode, address_mode, derivation_index,
                 required_confirmations, current_confirmations, status, webhook_url, return_url, metadata_json,
-                expires_at, watch_until, created_at, updated_at
+                cancelled_at, expires_at, watch_until, created_at, updated_at
              ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?
+                ?, ?, ?, ?, ?
              )",
         )
         .bind(&inv.id)
@@ -486,6 +558,7 @@ impl Storage {
         .bind(&inv.webhook_url)
         .bind(&inv.return_url)
         .bind(&metadata_str)
+        .bind(inv.cancelled_at)
         .bind(inv.expires_at)
         .bind(inv.watch_until)
         .bind(inv.created_at)
@@ -527,7 +600,7 @@ impl Storage {
         rows.into_iter().map(row_to_payment).collect()
     }
 
-    /// Atomically persist observed on-chain transfers, transition invoice state, and enqueue Webhook Outbox entries in one transaction
+    /// Atomically persist observed on-chain transfers, transition invoice state, and enqueue Webhook Outbox entries in one `BEGIN IMMEDIATE` transaction
     /// `authoritative_scan`: true when backed by a full chain scan (enables marking vanished unconfirmed txs as reorged)
     pub async fn apply_observations_and_transition(
         &self,
@@ -537,12 +610,62 @@ impl Storage {
         now_ts: i64,
         tolerance_bps: u32,
     ) -> Result<(Invoice, Option<WebhookEventType>), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        // Load latest invoice row FIRST inside the write lock so reorg & state checks never act on stale state
+        let fresh_row = sqlx::query("SELECT * FROM invoices WHERE id = ? AND network = ?")
+            .bind(&invoice.id)
+            .bind(invoice.network.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+        let fresh_invoice = row_to_invoice(fresh_row)?;
 
         let mut seen_keys = std::collections::HashSet::with_capacity(transfers.len());
 
         for t in transfers {
-            seen_keys.insert((t.tx_hash.clone(), t.output_index));
+            let canon_hash = canonicalize_tx_hash(fresh_invoice.chain, &t.tx_hash);
+
+            // Monero "Burning Bug" defense: refuse to credit a duplicate one-time stealth public key P
+            if fresh_invoice.chain == Chain::Xmr
+                && let Some(ref stealth_key) = t.stealth_key
+            {
+                let key_lc = stealth_key.trim().to_ascii_lowercase();
+                if !key_lc.is_empty() {
+                    let ins = sqlx::query(
+                        "INSERT OR IGNORE INTO xmr_seen_outputs (network, target_key, invoice_id, tx_hash, created_at)
+                         VALUES (?, ?, ?, ?, ?)",
+                    )
+                    .bind(fresh_invoice.network.as_str())
+                    .bind(&key_lc)
+                    .bind(&fresh_invoice.id)
+                    .bind(&canon_hash)
+                    .bind(now_ts)
+                    .execute(&mut *tx)
+                    .await?;
+                    if ins.rows_affected() == 0 {
+                        let owner: Option<(String, String)> = sqlx::query_as(
+                            "SELECT invoice_id, tx_hash FROM xmr_seen_outputs WHERE network = ? AND target_key = ?",
+                        )
+                        .bind(fresh_invoice.network.as_str())
+                        .bind(&key_lc)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        if owner.as_ref().is_some_and(|(oid, otx)| {
+                            oid != &fresh_invoice.id || otx != &canon_hash
+                        }) {
+                            warn!(
+                                invoice_id = %fresh_invoice.id,
+                                tx_hash = %canon_hash,
+                                target_key = %key_lc,
+                                "SECURITY: rejected duplicate Monero stealth output key (burning bug)"
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            seen_keys.insert((canon_hash.clone(), t.output_index));
             let pay_status = if t.is_confirmed {
                 PaymentStatus::Confirmed
             } else if t.confirmations > 0 || t.block_height.is_some() {
@@ -552,57 +675,153 @@ impl Storage {
             };
 
             let pay_id = Uuid::new_v4().to_string();
-            sqlx::query(
-                "INSERT INTO payments (
-                    id, invoice_id, chain, network, tx_hash, output_index,
-                    amount_atomic, block_height, block_hash, confirmations, status,
-                    observed_at, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT(chain, network, tx_hash, output_index) DO UPDATE SET
-                    amount_atomic = excluded.amount_atomic,
-                    block_height = excluded.block_height,
-                    block_hash = excluded.block_hash,
-                    confirmations = excluded.confirmations,
-                    status = excluded.status,
-                    updated_at = excluded.updated_at
-                 WHERE payments.invoice_id = excluded.invoice_id",
-            )
-            .bind(&pay_id)
-            .bind(&invoice.id)
-            .bind(invoice.chain.as_str())
-            .bind(invoice.network.as_str())
-            .bind(&t.tx_hash)
-            .bind(t.output_index)
-            .bind(t.amount.to_string())
-            .bind(t.block_height)
-            .bind(&t.block_hash)
-            .bind(t.confirmations as i64)
-            .bind(pay_status.as_str())
-            .bind(now_ts)
-            .bind(now_ts)
-            .execute(&mut *tx)
-            .await?;
+            let is_synthetic_balance = canon_hash.contains("_balance:");
+            if is_synthetic_balance {
+                // If an existing synthetic native EVM balance row was previously below `min_required`
+                // (e.g. 1-wei dust sent before expiry) and now increases, update `observed_at` to `now_ts`
+                // so a post-expiry top-up cannot inherit the dust's pre-expiry timestamp and settle as `Paid`.
+                let eff_tol = match fresh_invoice.address_mode {
+                    AddressMode::TreasuryAmount => 0,
+                    AddressMode::Derived => tolerance_bps,
+                };
+                let min_required = fresh_invoice
+                    .expected_atomic
+                    .min_accepted_with_tolerance(eff_tol);
+                let prev_bal_str: Option<String> = sqlx::query_scalar(
+                    "SELECT amount_atomic FROM payments
+                     WHERE chain = ? AND network = ? AND tx_hash = ? AND output_index = ? AND invoice_id = ?",
+                )
+                .bind(fresh_invoice.chain.as_str())
+                .bind(fresh_invoice.network.as_str())
+                .bind(&canon_hash)
+                .bind(t.output_index)
+                .bind(&fresh_invoice.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let bump_observed_at = prev_bal_str
+                    .as_deref()
+                    .and_then(|s| AtomicAmount::parse_atomic_str(s).ok())
+                    .is_some_and(|prev| prev < min_required && t.amount != prev);
+
+                // Synthetic native EVM balance snapshot may increase on top-ups; allow status progression cleanly
+                sqlx::query(
+                    "INSERT INTO payments (
+                        id, invoice_id, chain, network, tx_hash, output_index,
+                        amount_atomic, block_height, block_hash, confirmations, status,
+                        observed_at, updated_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(chain, network, tx_hash, output_index) DO UPDATE SET
+                        amount_atomic = excluded.amount_atomic,
+                        block_height = excluded.block_height,
+                        block_hash = excluded.block_hash,
+                        confirmations = CASE
+                            WHEN payments.amount_atomic = excluded.amount_atomic
+                            THEN MAX(payments.confirmations, excluded.confirmations)
+                            ELSE excluded.confirmations
+                        END,
+                        status = CASE
+                            WHEN payments.status = 'confirmed' AND payments.amount_atomic = excluded.amount_atomic
+                            THEN 'confirmed'
+                            ELSE excluded.status
+                        END,
+                        observed_at = CASE
+                            WHEN ? THEN excluded.observed_at
+                            ELSE payments.observed_at
+                        END,
+                        updated_at = excluded.updated_at
+                     WHERE payments.invoice_id = excluded.invoice_id",
+                )
+                .bind(&pay_id)
+                .bind(&fresh_invoice.id)
+                .bind(fresh_invoice.chain.as_str())
+                .bind(fresh_invoice.network.as_str())
+                .bind(&canon_hash)
+                .bind(t.output_index)
+                .bind(t.amount.to_string())
+                .bind(t.block_height)
+                .bind(&t.block_hash)
+                .bind(t.confirmations as i64)
+                .bind(pay_status.as_str())
+                .bind(now_ts)
+                .bind(now_ts)
+                .bind(bump_observed_at)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                // Guard against lagging backup RPC downgrading an already-confirmed real tx back to confirming
+                sqlx::query(
+                    "INSERT INTO payments (
+                        id, invoice_id, chain, network, tx_hash, output_index,
+                        amount_atomic, block_height, block_hash, confirmations, status,
+                        observed_at, updated_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(chain, network, tx_hash, output_index) DO UPDATE SET
+                        amount_atomic = excluded.amount_atomic,
+                        block_height = COALESCE(excluded.block_height, payments.block_height),
+                        block_hash = COALESCE(excluded.block_hash, payments.block_hash),
+                        confirmations = MAX(payments.confirmations, excluded.confirmations),
+                        status = CASE
+                            WHEN payments.status = 'confirmed' THEN 'confirmed'
+                            ELSE excluded.status
+                        END,
+                        updated_at = excluded.updated_at
+                     WHERE payments.invoice_id = excluded.invoice_id",
+                )
+                .bind(&pay_id)
+                .bind(&fresh_invoice.id)
+                .bind(fresh_invoice.chain.as_str())
+                .bind(fresh_invoice.network.as_str())
+                .bind(&canon_hash)
+                .bind(t.output_index)
+                .bind(t.amount.to_string())
+                .bind(t.block_height)
+                .bind(&t.block_hash)
+                .bind(t.confirmations as i64)
+                .bind(pay_status.as_str())
+                .bind(now_ts)
+                .bind(now_ts)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
 
-        // Reorg safeguard: if an authoritative scan no longer sees a previously unconfirmed tx for >= 120s (excluding sim_/manual_ entries), mark it reorged
-        if authoritative_scan && !invoice.status.is_terminal() {
-            let existing_unconfirmed = sqlx::query(
-                "SELECT id, tx_hash, output_index, updated_at FROM payments
-                 WHERE invoice_id = ? AND status IN ('detected', 'confirming')",
+        // Reorg safeguard: if an authoritative scan no longer sees a previously unconfirmed tx for >= 120s
+        // (or a recently observed confirmed partial payment on a non-terminal Underpaid invoice within 1h reorg depth),
+        // mark it reorged (excluding sim_/manual_ entries).
+        if authoritative_scan && !fresh_invoice.status.is_terminal() {
+            let existing = sqlx::query(
+                "SELECT id, tx_hash, output_index, status, observed_at, updated_at FROM payments
+                 WHERE invoice_id = ? AND status IN ('detected', 'confirming', 'confirmed')",
             )
-            .bind(&invoice.id)
+            .bind(&fresh_invoice.id)
             .fetch_all(&mut *tx)
             .await?;
 
-            for row in existing_unconfirmed {
+            for row in existing {
                 let pay_id: String = row.try_get("id")?;
                 let tx_hash: String = row.try_get("tx_hash")?;
                 let output_index: i64 = row.try_get("output_index")?;
+                let status_s: String = row.try_get("status")?;
+                let observed_at: i64 = row.try_get("observed_at")?;
                 let last_upd: i64 = row.try_get("updated_at")?;
                 if tx_hash.starts_with("sim_") || tx_hash.starts_with("manual_") {
                     continue;
                 }
-                if !seen_keys.contains(&(tx_hash, output_index)) && now_ts - last_upd >= 120 {
+                let canon_existing = canonicalize_tx_hash(fresh_invoice.chain, &tx_hash);
+                let vanished = !seen_keys.contains(&(canon_existing, output_index));
+                let should_reorg = if status_s == "confirmed" {
+                    // Only reorg recent confirmed partial payments on untruncated block-range chains
+                    // (EVM/XMR) for non-terminal Underpaid invoices; paginated TRON/SOL scans can
+                    // drop older txs under dust flooding and must not false-reorg confirmed deposits.
+                    vanished
+                        && fresh_invoice.status == InvoiceStatus::Underpaid
+                        && (fresh_invoice.chain.is_evm() || fresh_invoice.chain == Chain::Xmr)
+                        && now_ts - last_upd >= 180
+                        && now_ts - observed_at <= 3600
+                } else {
+                    vanished && now_ts - last_upd >= 120
+                };
+                if should_reorg {
                     sqlx::query(
                         "UPDATE payments SET status = 'reorged', confirmations = 0, updated_at = ? WHERE id = ?",
                     )
@@ -613,13 +832,6 @@ impl Storage {
                 }
             }
         }
-
-        // Reload the latest invoice row inside the transaction to prevent concurrent watcher/manual actions from emitting duplicate webhooks based on stale state
-        let fresh_row = sqlx::query("SELECT * FROM invoices WHERE id = ?")
-            .bind(&invoice.id)
-            .fetch_one(&mut *tx)
-            .await?;
-        let fresh_invoice = row_to_invoice(fresh_row)?;
 
         // Reload the complete set of payments inside the transaction for pure state evaluation
         let pay_rows =
@@ -652,7 +864,7 @@ impl Storage {
                 "UPDATE invoices
                  SET status = ?, received_atomic = ?, confirmed_atomic = ?,
                      current_confirmations = ?, updated_at = ?
-                 WHERE id = ?",
+                 WHERE id = ? AND network = ?",
             )
             .bind(updated.status.as_str())
             .bind(updated.received_atomic.to_string())
@@ -660,6 +872,7 @@ impl Storage {
             .bind(updated.current_confirmations as i64)
             .bind(now_ts)
             .bind(&updated.id)
+            .bind(updated.network.as_str())
             .execute(&mut *tx)
             .await?;
         }
@@ -670,10 +883,8 @@ impl Storage {
             let epay_payload = crate::epay::build_epay_notify_payload(&updated);
 
             let maybe_outbox = if let Some(epay_p) = epay_payload {
-                if matches!(
-                    event_type,
-                    WebhookEventType::InvoicePaid | WebhookEventType::InvoiceLatePaid
-                ) {
+                // Only emit EPay TRADE_SUCCESS for timely `InvoicePaid`, never for `InvoiceLatePaid` (expired/cancelled)
+                if event_type == WebhookEventType::InvoicePaid {
                     let body = serde_json::to_string(&epay_p)
                         .map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
                     Some((crate::epay::EPAY_EVENT_TYPE, body))
@@ -761,15 +972,30 @@ impl Storage {
         tx_hash: &str,
         output_index: i64,
     ) -> Result<Option<String>, sqlx::Error> {
-        sqlx::query_scalar(
-            "SELECT invoice_id FROM payments WHERE chain = ? AND network = ? AND tx_hash = ? AND output_index = ?",
-        )
-        .bind(chain.as_str())
-        .bind(network.as_str())
-        .bind(tx_hash)
-        .bind(output_index)
-        .fetch_optional(&self.pool)
-        .await
+        let canon = canonicalize_tx_hash(chain, tx_hash);
+        if chain.is_evm() || matches!(chain, Chain::Tron | Chain::Xmr) {
+            sqlx::query_scalar(
+                "SELECT invoice_id FROM payments
+                 WHERE chain = ? AND network = ? AND LOWER(tx_hash) = ? AND output_index = ?",
+            )
+            .bind(chain.as_str())
+            .bind(network.as_str())
+            .bind(&canon)
+            .bind(output_index)
+            .fetch_optional(&self.pool)
+            .await
+        } else {
+            sqlx::query_scalar(
+                "SELECT invoice_id FROM payments
+                 WHERE chain = ? AND network = ? AND tx_hash = ? AND output_index = ?",
+            )
+            .bind(chain.as_str())
+            .bind(network.as_str())
+            .bind(&canon)
+            .bind(output_index)
+            .fetch_optional(&self.pool)
+            .await
+        }
     }
 
     pub async fn fetch_due_webhooks(
@@ -840,7 +1066,7 @@ impl Storage {
 
     pub async fn replay_webhook(&self, id: &str, now_ts: i64) -> Result<bool, sqlx::Error> {
         let res = sqlx::query(
-            "UPDATE webhook_outbox SET status = 'pending', next_retry_at = ?, updated_at = ? WHERE id = ?",
+            "UPDATE webhook_outbox SET status = 'pending', attempts = 0, next_retry_at = ?, updated_at = ? WHERE id = ?",
         )
         .bind(now_ts)
         .bind(now_ts)
@@ -854,12 +1080,14 @@ impl Storage {
     /// Cancelled invoices remain inside `watch_until` so late on-chain deposits are still caught as `late_paid` / `underpaid`.
     pub async fn cancel_invoice(
         &self,
+        network: Network,
         invoice_id: &str,
         now_ts: i64,
     ) -> Result<CancelOutcome, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        let Some(row) = sqlx::query("SELECT * FROM invoices WHERE id = ?")
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(row) = sqlx::query("SELECT * FROM invoices WHERE id = ? AND network = ?")
             .bind(invoice_id)
+            .bind(network.as_str())
             .fetch_optional(&mut *tx)
             .await?
         else {
@@ -879,14 +1107,26 @@ impl Storage {
             ));
         }
 
-        sqlx::query("UPDATE invoices SET status = 'cancelled', updated_at = ? WHERE id = ?")
-            .bind(now_ts)
-            .bind(invoice_id)
-            .execute(&mut *tx)
-            .await?;
+        let res = sqlx::query(
+            "UPDATE invoices
+             SET status = 'cancelled', cancelled_at = ?, updated_at = ?
+             WHERE id = ? AND network = ? AND status = 'pending' AND received_atomic = '0'",
+        )
+        .bind(now_ts)
+        .bind(now_ts)
+        .bind(invoice_id)
+        .bind(network.as_str())
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Ok(CancelOutcome::Conflict(
+                "invoice state changed concurrently; cannot cancel".into(),
+            ));
+        }
 
         let mut updated = inv;
         updated.status = InvoiceStatus::Cancelled;
+        updated.cancelled_at = Some(now_ts);
         updated.updated_at = now_ts;
 
         let mut webhook_queued = false;
@@ -969,22 +1209,24 @@ impl Storage {
 
     pub async fn resolve_exception(
         &self,
+        network: Network,
         invoice_id: &str,
         note: &str,
         refund_tx_hash: Option<&str>,
         now_ts: i64,
     ) -> Result<Option<Invoice>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let res = sqlx::query(
             "UPDATE invoices
              SET resolved_at = ?, resolved_note = ?, refund_tx_hash = ?, updated_at = ?
-             WHERE id = ?",
+             WHERE id = ? AND network = ?",
         )
         .bind(now_ts)
         .bind(note)
         .bind(refund_tx_hash)
         .bind(now_ts)
         .bind(invoice_id)
+        .bind(network.as_str())
         .execute(&mut *tx)
         .await?;
 
@@ -1008,8 +1250,9 @@ impl Storage {
         .execute(&mut *tx)
         .await?;
 
-        let row = sqlx::query("SELECT * FROM invoices WHERE id = ?")
+        let row = sqlx::query("SELECT * FROM invoices WHERE id = ? AND network = ?")
             .bind(invoice_id)
+            .bind(network.as_str())
             .fetch_one(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -1227,12 +1470,16 @@ impl Storage {
 
     pub async fn find_checkout_session_by_idempotency(
         &self,
+        network: Network,
         key: &str,
     ) -> Result<Option<CheckoutSession>, sqlx::Error> {
-        let row = sqlx::query("SELECT * FROM checkout_sessions WHERE idempotency_key = ?")
-            .bind(key)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT * FROM checkout_sessions WHERE network = ? AND idempotency_key = ?",
+        )
+        .bind(network.as_str())
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
         row.map(row_to_checkout_session).transpose()
     }
 
@@ -1280,9 +1527,11 @@ impl Storage {
 
     pub async fn find_payout_by_idempotency(
         &self,
+        network: Network,
         key: &str,
     ) -> Result<Option<Payout>, sqlx::Error> {
-        let row = sqlx::query("SELECT * FROM payouts WHERE idempotency_key = ?")
+        let row = sqlx::query("SELECT * FROM payouts WHERE network = ? AND idempotency_key = ?")
+            .bind(network.as_str())
             .bind(key)
             .fetch_optional(&self.pool)
             .await?;
@@ -1319,23 +1568,84 @@ impl Storage {
         network: Network,
         id: &str,
         approved_by: &str,
+        policy: &PayoutPolicy,
         now_ts: i64,
-    ) -> Result<Option<Payout>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+    ) -> Result<Result<Option<Payout>, String>, sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(row) = sqlx::query("SELECT * FROM payouts WHERE id = ? AND network = ?")
             .bind(id)
             .bind(network.as_str())
             .fetch_optional(&mut *tx)
             .await?
         else {
-            return Ok(None);
+            return Ok(Ok(None));
         };
         let mut payout = row_to_payout(row)?;
         if payout.status != PayoutStatus::PendingApproval {
-            return Ok(Some(payout));
+            return Ok(Err(format!(
+                "payout {id} cannot be approved from status {}",
+                payout.status
+            )));
         }
 
-        sqlx::query(
+        // For Refund payouts, re-verify invoice state inside the write lock (blocks double-refund after manual
+        // resolution and blocks approving a refund whose Underpaid partial deposit was reorged).
+        if payout.kind == PayoutKind::Refund {
+            let Some(ref inv_id) = payout.invoice_id else {
+                return Ok(Err("refund payout is missing invoice_id".into()));
+            };
+            let Some(inv_row) =
+                sqlx::query("SELECT * FROM invoices WHERE id = ? AND network = ?")
+                    .bind(inv_id)
+                    .bind(network.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?
+            else {
+                return Ok(Err(format!("referenced invoice {inv_id} not found")));
+            };
+            let inv = row_to_invoice(inv_row)?;
+            if inv.refund_tx_hash.is_some() {
+                return Ok(Err(format!(
+                    "invoice {inv_id} already has a recorded refund_tx_hash"
+                )));
+            }
+            if payout.amount_atomic > inv.confirmed_atomic {
+                return Ok(Err(format!(
+                    "refund amount {} now exceeds invoice confirmed amount {}",
+                    payout.amount_atomic.format_decimal(inv.decimals),
+                    inv.confirmed_atomic.format_decimal(inv.decimals)
+                )));
+            }
+        }
+
+        // Re-evaluate current policy & rolling 24h approved/executed spend (both chain-scoped & asset-wide)
+        let (daily_chain_dec, daily_asset_dec) = sum_rolling_24h_spend_both_decimal(
+            &mut tx,
+            network,
+            payout.chain,
+            &payout.asset,
+            now_ts - 86_400,
+            true,
+            Some(&payout.id),
+        )
+        .await?;
+
+        if let Err(v) = evaluate_payout_policy_dual_decimal(
+            policy,
+            payout.chain,
+            &payout.asset,
+            payout.decimals,
+            payout.kind,
+            &payout.to_address,
+            payout.amount_atomic,
+            daily_chain_dec,
+            daily_asset_dec,
+            false,
+        ) {
+            return Ok(Err(v.to_string()));
+        }
+
+        let res = sqlx::query(
             "UPDATE payouts
              SET status = 'approved', approved_by = ?, approved_at = ?, updated_at = ?
              WHERE id = ? AND network = ? AND status = 'pending_approval'",
@@ -1347,6 +1657,9 @@ impl Storage {
         .bind(network.as_str())
         .execute(&mut *tx)
         .await?;
+        if res.rows_affected() != 1 {
+            return Ok(Err("payout state changed concurrently".into()));
+        }
 
         payout.status = PayoutStatus::Approved;
         payout.approved_by = Some(approved_by.to_string());
@@ -1361,7 +1674,7 @@ impl Storage {
         )
         .await?;
         tx.commit().await?;
-        Ok(Some(payout))
+        Ok(Ok(Some(payout)))
     }
 
     pub async fn reject_payout(
@@ -1371,7 +1684,7 @@ impl Storage {
         reason: &str,
         now_ts: i64,
     ) -> Result<Option<Payout>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(row) = sqlx::query("SELECT * FROM payouts WHERE id = ? AND network = ?")
             .bind(id)
             .bind(network.as_str())
@@ -1385,13 +1698,13 @@ impl Storage {
             payout.status,
             PayoutStatus::PendingApproval | PayoutStatus::Approved
         ) {
-            return Ok(Some(payout));
+            return Ok(None);
         }
 
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE payouts
              SET status = 'rejected', rejected_reason = ?, updated_at = ?
-             WHERE id = ? AND network = ?",
+             WHERE id = ? AND network = ? AND status IN ('pending_approval', 'approved')",
         )
         .bind(reason)
         .bind(now_ts)
@@ -1399,6 +1712,9 @@ impl Storage {
         .bind(network.as_str())
         .execute(&mut *tx)
         .await?;
+        if res.rows_affected() != 1 {
+            return Ok(None);
+        }
 
         payout.status = PayoutStatus::Rejected;
         payout.rejected_reason = Some(reason.to_string());
@@ -1421,7 +1737,7 @@ impl Storage {
         id: &str,
         now_ts: i64,
     ) -> Result<Option<Payout>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(row) = sqlx::query("SELECT * FROM payouts WHERE id = ? AND network = ?")
             .bind(id)
             .bind(network.as_str())
@@ -1435,17 +1751,22 @@ impl Storage {
             payout.status,
             PayoutStatus::PendingApproval | PayoutStatus::Approved
         ) {
-            return Ok(Some(payout));
+            return Ok(None);
         }
 
-        sqlx::query(
-            "UPDATE payouts SET status = 'cancelled', updated_at = ? WHERE id = ? AND network = ?",
+        let res = sqlx::query(
+            "UPDATE payouts
+             SET status = 'cancelled', updated_at = ?
+             WHERE id = ? AND network = ? AND status IN ('pending_approval', 'approved')",
         )
         .bind(now_ts)
         .bind(id)
         .bind(network.as_str())
         .execute(&mut *tx)
         .await?;
+        if res.rows_affected() != 1 {
+            return Ok(None);
+        }
 
         payout.status = PayoutStatus::Cancelled;
         payout.updated_at = now_ts;
@@ -1475,144 +1796,198 @@ impl Storage {
             .transpose()
             .map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
 
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        // Use managed `sqlx::Transaction` with BEGIN IMMEDIATE so future cancellation, panic, or
+        // COMMIT errors always roll back cleanly instead of poisoning the SQLite connection pool.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-        let res: Result<Result<Payout, String>, sqlx::Error> = async {
-            // Prevent accidental double-refunds for the same invoice while an active or confirmed refund exists
-            if payout.kind == PayoutKind::Refund
-                && let Some(ref inv_id) = payout.invoice_id
+        // Check idempotency key FIRST inside the write lock so concurrent retries return the existing payout cleanly
+        // instead of failing daily-cap / duplicate-refund checks, and reject conflicting parameter reuse.
+        if let Some(ref idem_key) = payout.idempotency_key
+            && let Some(existing_row) =
+                sqlx::query("SELECT * FROM payouts WHERE network = ? AND idempotency_key = ?")
+                    .bind(payout.network.as_str())
+                    .bind(idem_key)
+                    .fetch_optional(&mut *tx)
+                    .await?
+        {
+            let existing = row_to_payout(existing_row)?;
+            let same_dest = if existing.chain.is_evm() {
+                existing
+                    .to_address
+                    .eq_ignore_ascii_case(&payout.to_address)
+            } else {
+                existing.to_address == payout.to_address
+            };
+            if existing.chain != payout.chain
+                || !existing.asset.eq_ignore_ascii_case(&payout.asset)
+                || existing.kind != payout.kind
+                || existing.amount_atomic != payout.amount_atomic
+                || existing.invoice_id != payout.invoice_id
+                || !same_dest
             {
-                let existing_refund: Option<String> = sqlx::query_scalar(
-                    "SELECT id FROM payouts
-                     WHERE network = ? AND invoice_id = ? AND kind = 'refund'
-                       AND status IN ('pending_approval', 'approved', 'leased', 'broadcasted', 'confirmed')
-                     LIMIT 1",
-                )
-                .bind(payout.network.as_str())
+                return Ok(Err(
+                    "Idempotency-Key was already used with different payout parameters".into(),
+                ));
+            }
+            return Ok(Ok(existing));
+        }
+
+        // Enforce strict invoice-to-refund integrity and prevent double-refunds or over-refunds
+        if payout.kind == PayoutKind::Refund {
+            let Some(ref inv_id) = payout.invoice_id else {
+                return Ok(Err("refund payouts must reference an invoice_id".into()));
+            };
+            let Some(inv_row) = sqlx::query("SELECT * FROM invoices WHERE id = ? AND network = ?")
                 .bind(inv_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-                if let Some(dup_id) = existing_refund {
-                    return Ok(Err(format!(
-                        "invoice {inv_id} already has an active or confirmed refund payout ({dup_id})"
-                    )));
-                }
+                .bind(payout.network.as_str())
+                .fetch_optional(&mut *tx)
+                .await?
+            else {
+                return Ok(Err(format!(
+                    "referenced invoice {inv_id} not found on network {}",
+                    payout.network
+                )));
+            };
+            let inv = row_to_invoice(inv_row)?;
+            let contract_matches = match (&inv.contract, &payout.contract) {
+                (None, None) => true,
+                (Some(a), Some(b)) if inv.chain.is_evm() => a.eq_ignore_ascii_case(b),
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            };
+            if inv.chain != payout.chain
+                || !inv.asset.eq_ignore_ascii_case(&payout.asset)
+                || inv.decimals != payout.decimals
+                || !contract_matches
+            {
+                return Ok(Err(format!(
+                    "refund asset spec ({}:{} dec={}) does not match invoice ({}:{} dec={})",
+                    payout.chain, payout.asset, payout.decimals, inv.chain, inv.asset, inv.decimals
+                )));
             }
-
-            let rows = sqlx::query(
-                "SELECT amount_atomic FROM payouts
-                 WHERE network = ? AND chain = ? AND asset = ?
-                   AND status IN ('pending_approval', 'approved', 'leased', 'broadcasted', 'confirmed')
-                   AND created_at >= ?",
+            if inv.refund_tx_hash.is_some() {
+                return Ok(Err(format!(
+                    "invoice {inv_id} was already refunded (refund_tx_hash is already recorded)"
+                )));
+            }
+            if inv.confirmed_atomic.0 == 0 {
+                return Ok(Err(format!(
+                    "cannot refund invoice {inv_id} with zero confirmed funds"
+                )));
+            }
+            if payout.amount_atomic > inv.confirmed_atomic {
+                return Ok(Err(format!(
+                    "refund amount {} exceeds invoice confirmed amount {}",
+                    payout.amount_atomic.format_decimal(inv.decimals),
+                    inv.confirmed_atomic.format_decimal(inv.decimals)
+                )));
+            }
+            let existing_refund: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM payouts
+                 WHERE network = ? AND invoice_id = ? AND kind = 'refund'
+                   AND status IN ('pending_approval', 'approved', 'leased', 'broadcasted', 'broadcast_uncertain', 'confirmed')
+                 LIMIT 1",
             )
             .bind(payout.network.as_str())
-            .bind(payout.chain.as_str())
-            .bind(&payout.asset)
-            .bind(payout.created_at - 86_400)
-            .fetch_all(&mut *conn)
+            .bind(inv_id)
+            .fetch_optional(&mut *tx)
             .await?;
-
-            let mut daily_spent = AtomicAmount::ZERO;
-            for row in rows {
-                let amt_s: String = row.try_get("amount_atomic")?;
-                let amt = decode_domain(AtomicAmount::parse_atomic_str(&amt_s))?;
-                daily_spent = daily_spent.saturating_add(amt);
-            }
-
-            let outcome = match evaluate_payout_policy(
-                policy,
-                payout.chain,
-                &payout.asset,
-                payout.decimals,
-                payout.kind,
-                &payout.to_address,
-                payout.amount_atomic,
-                daily_spent,
-            ) {
-                Ok(o) => o,
-                Err(v) => return Ok(Err(v.to_string())),
-            };
-
-            let (approved_by, approved_at, initial_event) = match outcome {
-                PolicyApprovalOutcome::AutoApproved => (
-                    Some("policy:auto".to_string()),
-                    Some(payout.created_at),
-                    PayoutWebhookEventType::PayoutApproved,
-                ),
-                PolicyApprovalOutcome::ManualApprovalRequired => {
-                    (None, None, PayoutWebhookEventType::PayoutCreated)
-                }
-            };
-            payout.status = outcome.initial_status();
-            payout.policy_decision = Some(outcome.as_str().to_string());
-            payout.approved_by = approved_by;
-            payout.approved_at = approved_at;
-
-            sqlx::query(
-                "INSERT INTO payouts (
-                    id, idempotency_key, external_id, invoice_id, network, chain, asset, contract, decimals,
-                    kind, to_address, amount_atomic, status, policy_decision, approved_by, approved_at,
-                    rejected_reason, lease_owner, lease_token, lease_expires_at, tx_hash, fee_atomic,
-                    error_message, attempts, webhook_url, metadata_json, created_at, updated_at
-                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?
-                 )",
-            )
-            .bind(&payout.id)
-            .bind(&payout.idempotency_key)
-            .bind(&payout.external_id)
-            .bind(&payout.invoice_id)
-            .bind(payout.network.as_str())
-            .bind(payout.chain.as_str())
-            .bind(&payout.asset)
-            .bind(&payout.contract)
-            .bind(i64::from(payout.decimals))
-            .bind(payout.kind.as_str())
-            .bind(&payout.to_address)
-            .bind(payout.amount_atomic.to_string())
-            .bind(payout.status.as_str())
-            .bind(&payout.policy_decision)
-            .bind(&payout.approved_by)
-            .bind(payout.approved_at)
-            .bind(&payout.rejected_reason)
-            .bind(&payout.lease_owner)
-            .bind(&payout.lease_token)
-            .bind(payout.lease_expires_at)
-            .bind(&payout.tx_hash)
-            .bind(payout.fee_atomic.map(|f| f.to_string()))
-            .bind(&payout.error_message)
-            .bind(payout.attempts)
-            .bind(&payout.webhook_url)
-            .bind(meta_str)
-            .bind(payout.created_at)
-            .bind(payout.updated_at)
-            .execute(&mut *conn)
-            .await?;
-
-            enqueue_payout_webhook_conn(&mut conn, &payout, initial_event, payout.created_at)
-                .await?;
-            Ok(Ok(payout))
-        }
-        .await;
-
-        match res {
-            Ok(Ok(p)) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
-                Ok(Ok(p))
-            }
-            Ok(Err(policy_err)) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Ok(Err(policy_err))
-            }
-            Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(e)
+            if let Some(dup_id) = existing_refund {
+                return Ok(Err(format!(
+                    "invoice {inv_id} already has an active, uncertain, or confirmed refund payout ({dup_id})"
+                )));
             }
         }
+
+        let (daily_chain_dec, daily_asset_dec) = sum_rolling_24h_spend_both_decimal(
+            &mut tx,
+            payout.network,
+            payout.chain,
+            &payout.asset,
+            payout.created_at - 86_400,
+            false,
+            None,
+        )
+        .await?;
+
+        let outcome = match evaluate_payout_policy_dual_decimal(
+            policy,
+            payout.chain,
+            &payout.asset,
+            payout.decimals,
+            payout.kind,
+            &payout.to_address,
+            payout.amount_atomic,
+            daily_chain_dec,
+            daily_asset_dec,
+            false,
+        ) {
+            Ok(o) => o,
+            Err(v) => return Ok(Err(v.to_string())),
+        };
+
+        let (approved_by, approved_at, initial_event) = match outcome {
+            PolicyApprovalOutcome::AutoApproved => (
+                Some("policy:auto".to_string()),
+                Some(payout.created_at),
+                PayoutWebhookEventType::PayoutApproved,
+            ),
+            PolicyApprovalOutcome::ManualApprovalRequired => {
+                (None, None, PayoutWebhookEventType::PayoutCreated)
+            }
+        };
+        payout.status = outcome.initial_status();
+        payout.policy_decision = Some(outcome.as_str().to_string());
+        payout.approved_by = approved_by;
+        payout.approved_at = approved_at;
+
+        sqlx::query(
+            "INSERT INTO payouts (
+                id, idempotency_key, external_id, invoice_id, network, chain, asset, contract, decimals,
+                kind, to_address, amount_atomic, status, policy_decision, approved_by, approved_at,
+                rejected_reason, lease_owner, lease_token, lease_expires_at, tx_hash, fee_atomic,
+                error_message, attempts, webhook_url, metadata_json, created_at, updated_at
+             ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?
+             )",
+        )
+        .bind(&payout.id)
+        .bind(&payout.idempotency_key)
+        .bind(&payout.external_id)
+        .bind(&payout.invoice_id)
+        .bind(payout.network.as_str())
+        .bind(payout.chain.as_str())
+        .bind(&payout.asset)
+        .bind(&payout.contract)
+        .bind(i64::from(payout.decimals))
+        .bind(payout.kind.as_str())
+        .bind(&payout.to_address)
+        .bind(payout.amount_atomic.to_string())
+        .bind(payout.status.as_str())
+        .bind(&payout.policy_decision)
+        .bind(&payout.approved_by)
+        .bind(payout.approved_at)
+        .bind(&payout.rejected_reason)
+        .bind(&payout.lease_owner)
+        .bind(&payout.lease_token)
+        .bind(payout.lease_expires_at)
+        .bind(&payout.tx_hash)
+        .bind(payout.fee_atomic.map(|f| f.to_string()))
+        .bind(&payout.error_message)
+        .bind(payout.attempts)
+        .bind(&payout.webhook_url)
+        .bind(meta_str)
+        .bind(payout.created_at)
+        .bind(payout.updated_at)
+        .execute(&mut *tx)
+        .await?;
+
+        enqueue_payout_webhook(&mut tx, &payout, initial_event, payout.created_at).await?;
+        tx.commit().await?;
+        Ok(Ok(payout))
     }
 
     pub async fn requeue_expired_leased_payout(
@@ -1621,7 +1996,7 @@ impl Storage {
         id: &str,
         now_ts: i64,
     ) -> Result<Option<Payout>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(row) = sqlx::query("SELECT * FROM payouts WHERE id = ? AND network = ?")
             .bind(id)
             .bind(network.as_str())
@@ -1633,17 +2008,21 @@ impl Storage {
         let mut payout = row_to_payout(row)?;
         let expired = payout.lease_expires_at.is_some_and(|exp| exp <= now_ts);
         if payout.status != PayoutStatus::Leased || payout.tx_hash.is_some() || !expired {
-            return Ok(Some(payout));
+            return Ok(None);
         }
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE payouts
              SET status = 'approved', lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = ?
-             WHERE id = ? AND status = 'leased' AND tx_hash IS NULL",
+             WHERE id = ? AND network = ? AND status = 'leased' AND tx_hash IS NULL",
         )
         .bind(now_ts)
         .bind(id)
+        .bind(network.as_str())
         .execute(&mut *tx)
         .await?;
+        if res.rows_affected() != 1 {
+            return Ok(None);
+        }
         payout.status = PayoutStatus::Approved;
         payout.lease_owner = None;
         payout.lease_token = None;
@@ -1663,84 +2042,70 @@ impl Storage {
         allowed_chains: &[Chain],
         now_ts: i64,
     ) -> Result<Option<Payout>, sqlx::Error> {
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-        let result: Result<Option<Payout>, sqlx::Error> = async {
-            // Filter allowed_chains in SQL directly to avoid head-of-line starvation when another chain has a large backlog
-            let selected_row = if allowed_chains.is_empty() {
-                sqlx::query(
-                    "SELECT * FROM payouts
-                     WHERE network = ? AND status = 'approved'
-                     ORDER BY created_at ASC
-                     LIMIT 1",
-                )
-                .bind(network.as_str())
-                .fetch_optional(&mut *conn)
-                .await?
-            } else {
-                let placeholders = vec!["?"; allowed_chains.len()].join(", ");
-                let sql = format!(
-                    "SELECT * FROM payouts
-                     WHERE network = ? AND status = 'approved' AND chain IN ({placeholders})
-                     ORDER BY created_at ASC
-                     LIMIT 1"
-                );
-                let mut q = sqlx::query(&sql).bind(network.as_str());
-                for c in allowed_chains {
-                    q = q.bind(c.as_str());
-                }
-                q.fetch_optional(&mut *conn).await?
-            };
-
-            let Some(row) = selected_row else {
-                return Ok(None);
-            };
-            let mut payout = row_to_payout(row)?;
-
-            let lease_token = Uuid::new_v4().simple().to_string();
-            let lease_expires_at = now_ts + lease_ttl_secs.max(30);
-            let new_attempts = payout.attempts + 1;
-
+        // Filter allowed_chains in SQL directly to avoid head-of-line starvation when another chain has a large backlog
+        let selected_row = if allowed_chains.is_empty() {
             sqlx::query(
-                "UPDATE payouts
-                 SET status = 'leased',
-                     lease_owner = ?,
-                     lease_token = ?,
-                     lease_expires_at = ?,
-                     attempts = ?,
-                     updated_at = ?
-                 WHERE id = ?",
+                "SELECT * FROM payouts
+                 WHERE network = ? AND status = 'approved'
+                 ORDER BY created_at ASC
+                 LIMIT 1",
             )
-            .bind(worker_id)
-            .bind(&lease_token)
-            .bind(lease_expires_at)
-            .bind(new_attempts)
-            .bind(now_ts)
-            .bind(&payout.id)
-            .execute(&mut *conn)
-            .await?;
-
-            payout.status = PayoutStatus::Leased;
-            payout.lease_owner = Some(worker_id.to_string());
-            payout.lease_token = Some(lease_token);
-            payout.lease_expires_at = Some(lease_expires_at);
-            payout.attempts = new_attempts;
-            payout.updated_at = now_ts;
-            Ok(Some(payout))
-        }
-        .await;
-
-        match result {
-            Ok(v) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
-                Ok(v)
+            .bind(network.as_str())
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            let placeholders = vec!["?"; allowed_chains.len()].join(", ");
+            let sql = format!(
+                "SELECT * FROM payouts
+                 WHERE network = ? AND status = 'approved' AND chain IN ({placeholders})
+                 ORDER BY created_at ASC
+                 LIMIT 1"
+            );
+            let mut q = sqlx::query(&sql).bind(network.as_str());
+            for c in allowed_chains {
+                q = q.bind(c.as_str());
             }
-            Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(e)
-            }
-        }
+            q.fetch_optional(&mut *tx).await?
+        };
+
+        let Some(row) = selected_row else {
+            return Ok(None);
+        };
+        let mut payout = row_to_payout(row)?;
+
+        let lease_token = Uuid::new_v4().simple().to_string();
+        let lease_expires_at = now_ts + lease_ttl_secs.max(30);
+        let new_attempts = payout.attempts + 1;
+
+        sqlx::query(
+            "UPDATE payouts
+             SET status = 'leased',
+                 lease_owner = ?,
+                 lease_token = ?,
+                 lease_expires_at = ?,
+                 attempts = ?,
+                 updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(worker_id)
+        .bind(&lease_token)
+        .bind(lease_expires_at)
+        .bind(new_attempts)
+        .bind(now_ts)
+        .bind(&payout.id)
+        .execute(&mut *tx)
+        .await?;
+
+        payout.status = PayoutStatus::Leased;
+        payout.lease_owner = Some(worker_id.to_string());
+        payout.lease_token = Some(lease_token);
+        payout.lease_expires_at = Some(lease_expires_at);
+        payout.attempts = new_attempts;
+        payout.updated_at = now_ts;
+        tx.commit().await?;
+        Ok(Some(payout))
     }
 
     pub async fn mark_payout_broadcasted(
@@ -1752,7 +2117,7 @@ impl Storage {
         fee_atomic: Option<AtomicAmount>,
         now_ts: i64,
     ) -> Result<Option<Payout>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(row) = sqlx::query("SELECT * FROM payouts WHERE id = ? AND network = ?")
             .bind(id)
             .bind(network.as_str())
@@ -1769,10 +2134,10 @@ impl Storage {
             return Ok(None);
         }
 
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE payouts
              SET status = 'broadcasted', tx_hash = ?, fee_atomic = ?, error_message = NULL, updated_at = ?
-             WHERE id = ? AND network = ? AND lease_token = ?",
+             WHERE id = ? AND network = ? AND status = 'leased' AND lease_token = ?",
         )
         .bind(tx_hash)
         .bind(fee_atomic.map(|f| f.to_string()))
@@ -1782,6 +2147,9 @@ impl Storage {
         .bind(lease_token)
         .execute(&mut *tx)
         .await?;
+        if res.rows_affected() != 1 {
+            return Ok(None);
+        }
 
         payout.status = PayoutStatus::Broadcasted;
         payout.tx_hash = Some(tx_hash.to_string());
@@ -1800,6 +2168,77 @@ impl Storage {
         Ok(Some(payout))
     }
 
+    /// Persists an ambiguous broadcast outcome (`BroadcastUncertain`) without releasing the daily spend cap
+    /// or double-refund lock and without emitting `payout.failed`, while retaining `tx_hash` for confirmation polling.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_payout_broadcast_uncertain(
+        &self,
+        network: Network,
+        id: &str,
+        lease_token: &str,
+        tx_hash: Option<&str>,
+        error_message: &str,
+        now_ts: i64,
+    ) -> Result<Option<Payout>, sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(row) = sqlx::query("SELECT * FROM payouts WHERE id = ? AND network = ?")
+            .bind(id)
+            .bind(network.as_str())
+            .fetch_optional(&mut *tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut payout = row_to_payout(row)?;
+        let token_ok = payout.lease_token.as_deref().is_some_and(|t| {
+            crate::security::constant_time_eq(t.as_bytes(), lease_token.as_bytes())
+        });
+        if !token_ok || payout.status != PayoutStatus::Leased {
+            return Ok(None);
+        }
+
+        let final_tx = tx_hash
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| payout.tx_hash.clone());
+
+        let res = sqlx::query(
+            "UPDATE payouts
+             SET status = 'broadcast_uncertain',
+                 tx_hash = COALESCE(?, tx_hash),
+                 error_message = ?,
+                 updated_at = ?
+             WHERE id = ? AND network = ? AND status = 'leased' AND lease_token = ?",
+        )
+        .bind(&final_tx)
+        .bind(error_message)
+        .bind(now_ts)
+        .bind(id)
+        .bind(network.as_str())
+        .bind(lease_token)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() != 1 {
+            return Ok(None);
+        }
+
+        payout.status = PayoutStatus::BroadcastUncertain;
+        payout.tx_hash = final_tx;
+        payout.error_message = Some(error_message.to_string());
+        payout.updated_at = now_ts;
+
+        enqueue_payout_webhook(
+            &mut tx,
+            &payout,
+            PayoutWebhookEventType::PayoutBroadcastUncertain,
+            now_ts,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(payout))
+    }
+
     pub async fn mark_payout_confirmed(
         &self,
         network: Network,
@@ -1809,7 +2248,7 @@ impl Storage {
         fee_atomic: Option<AtomicAmount>,
         now_ts: i64,
     ) -> Result<Option<Payout>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(row) = sqlx::query("SELECT * FROM payouts WHERE id = ? AND network = ?")
             .bind(id)
             .bind(network.as_str())
@@ -1825,7 +2264,7 @@ impl Storage {
         if !token_ok
             || !matches!(
                 payout.status,
-                PayoutStatus::Leased | PayoutStatus::Broadcasted
+                PayoutStatus::Leased | PayoutStatus::Broadcasted | PayoutStatus::BroadcastUncertain
             )
         {
             return Ok(None);
@@ -1836,10 +2275,10 @@ impl Storage {
             .or_else(|| payout.tx_hash.clone());
         let final_fee = fee_atomic.or(payout.fee_atomic);
 
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE payouts
              SET status = 'confirmed', tx_hash = ?, fee_atomic = ?, error_message = NULL, updated_at = ?
-             WHERE id = ? AND network = ? AND lease_token = ?",
+             WHERE id = ? AND network = ? AND status IN ('leased', 'broadcasted', 'broadcast_uncertain') AND lease_token = ?",
         )
         .bind(&final_tx)
         .bind(final_fee.map(|f| f.to_string()))
@@ -1849,6 +2288,9 @@ impl Storage {
         .bind(lease_token)
         .execute(&mut *tx)
         .await?;
+        if res.rows_affected() != 1 {
+            return Ok(None);
+        }
 
         // If this confirmed payout is a refund linked to an invoice, automatically record refund_tx_hash and resolve the exception
         if payout.kind == PayoutKind::Refund
@@ -1857,17 +2299,18 @@ impl Storage {
             let note = format!("auto-refunded via payout {}", payout.id);
             sqlx::query(
                 "UPDATE invoices
-                 SET refund_tx_hash = COALESCE(?, refund_tx_hash),
+                 SET refund_tx_hash = COALESCE(refund_tx_hash, ?),
                      resolved_at = COALESCE(resolved_at, ?),
                      resolved_note = COALESCE(resolved_note, ?),
                      updated_at = ?
-                 WHERE id = ?",
+                 WHERE id = ? AND network = ?",
             )
             .bind(&final_tx)
             .bind(now_ts)
             .bind(&note)
             .bind(now_ts)
             .bind(inv_id)
+            .bind(network.as_str())
             .execute(&mut *tx)
             .await?;
         }
@@ -1900,7 +2343,7 @@ impl Storage {
         max_attempts: i64,
         now_ts: i64,
     ) -> Result<Option<Payout>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(row) = sqlx::query("SELECT * FROM payouts WHERE id = ? AND network = ?")
             .bind(id)
             .bind(network.as_str())
@@ -1916,13 +2359,13 @@ impl Storage {
         if !token_ok
             || !matches!(
                 payout.status,
-                PayoutStatus::Leased | PayoutStatus::Broadcasted
+                PayoutStatus::Leased | PayoutStatus::Broadcasted | PayoutStatus::BroadcastUncertain
             )
         {
             return Ok(None);
         }
 
-        // Only re-queue for retry if NOT yet broadcasted (broadcasted txs must never be blindly re-signed!)
+        // Only re-queue for retry if NOT yet broadcasted (broadcasted/uncertain txs must never be blindly re-signed!)
         let should_retry = retryable
             && payout.status == PayoutStatus::Leased
             && payout.tx_hash.is_none()
@@ -1934,7 +2377,7 @@ impl Storage {
             PayoutStatus::Failed
         };
 
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE payouts
              SET status = ?,
                  error_message = ?,
@@ -1942,7 +2385,7 @@ impl Storage {
                  lease_token = CASE WHEN ? = 'approved' THEN NULL ELSE lease_token END,
                  lease_expires_at = CASE WHEN ? = 'approved' THEN NULL ELSE lease_expires_at END,
                  updated_at = ?
-             WHERE id = ? AND network = ?",
+             WHERE id = ? AND network = ? AND status IN ('leased', 'broadcasted', 'broadcast_uncertain') AND lease_token = ?",
         )
         .bind(next_status.as_str())
         .bind(error_message)
@@ -1952,8 +2395,12 @@ impl Storage {
         .bind(now_ts)
         .bind(id)
         .bind(network.as_str())
+        .bind(lease_token)
         .execute(&mut *tx)
         .await?;
+        if res.rows_affected() != 1 {
+            return Ok(None);
+        }
 
         payout.status = next_status;
         payout.error_message = Some(error_message.to_string());
@@ -1986,7 +2433,7 @@ impl Storage {
         note: Option<&str>,
         now_ts: i64,
     ) -> Result<Option<Payout>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(row) = sqlx::query("SELECT * FROM payouts WHERE id = ? AND network = ?")
             .bind(id)
             .bind(network.as_str())
@@ -2004,7 +2451,7 @@ impl Storage {
         }
 
         let restored_attempts = payout.attempts.saturating_sub(1);
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE payouts
              SET status = 'approved',
                  attempts = ?,
@@ -2013,7 +2460,7 @@ impl Storage {
                  lease_token = NULL,
                  lease_expires_at = NULL,
                  updated_at = ?
-             WHERE id = ? AND network = ? AND lease_token = ?",
+             WHERE id = ? AND network = ? AND status = 'leased' AND lease_token = ? AND tx_hash IS NULL",
         )
         .bind(restored_attempts)
         .bind(note)
@@ -2023,6 +2470,9 @@ impl Storage {
         .bind(lease_token)
         .execute(&mut *tx)
         .await?;
+        if res.rows_affected() != 1 {
+            return Ok(None);
+        }
 
         payout.status = PayoutStatus::Approved;
         payout.attempts = restored_attempts;
@@ -2044,7 +2494,9 @@ impl Storage {
     ) -> Result<Vec<Payout>, sqlx::Error> {
         let rows = sqlx::query(
             "SELECT * FROM payouts
-             WHERE network = ? AND status = 'broadcasted'
+             WHERE network = ?
+               AND status IN ('broadcasted', 'broadcast_uncertain')
+               AND tx_hash IS NOT NULL
              ORDER BY updated_at ASC
              LIMIT ?",
         )
@@ -2054,6 +2506,59 @@ impl Storage {
         .await?;
         rows.into_iter().map(row_to_payout).collect()
     }
+}
+
+/// Sums rolling 24h payout spend in normalized human `Decimal` units so asset-wide caps (e.g. `USDT = "2000"`)
+/// aggregate across ALL enabled chains even when token decimals differ (e.g. 6-decimal ETH USDT vs 18-decimal BSC USDT).
+/// Computes BOTH the chain-scoped 24h spend and the cross-chain asset-wide 24h spend in a single
+/// query so chain-qualified caps (`"eth:USDT"`) and global asset caps (`"USDT"`) are both enforced.
+#[allow(clippy::too_many_arguments)]
+async fn sum_rolling_24h_spend_both_decimal(
+    conn: &mut sqlx::SqliteConnection,
+    network: Network,
+    chain: Chain,
+    asset: &str,
+    since_ts: i64,
+    approved_only: bool,
+    exclude_payout_id: Option<&str>,
+) -> Result<(Decimal, Decimal), sqlx::Error> {
+    let statuses = if approved_only {
+        "('approved', 'leased', 'broadcasted', 'broadcast_uncertain', 'confirmed')"
+    } else {
+        "('pending_approval', 'approved', 'leased', 'broadcasted', 'broadcast_uncertain', 'confirmed')"
+    };
+
+    let sql = format!(
+        "SELECT chain, amount_atomic, decimals FROM payouts
+         WHERE network = ? AND UPPER(TRIM(asset)) = UPPER(TRIM(?))
+           AND status IN {statuses}
+           AND COALESCE(approved_at, created_at) >= ?
+           AND (? IS NULL OR id != ?)"
+    );
+    let rows = sqlx::query(&sql)
+        .bind(network.as_str())
+        .bind(asset)
+        .bind(since_ts)
+        .bind(exclude_payout_id)
+        .bind(exclude_payout_id)
+        .fetch_all(conn)
+        .await?;
+
+    let mut chain_total = Decimal::ZERO;
+    let mut asset_total = Decimal::ZERO;
+    let target_chain = chain.as_str();
+    for row in rows {
+        let row_chain: String = row.try_get("chain")?;
+        let amt_s: String = row.try_get("amount_atomic")?;
+        let decs: i64 = row.try_get("decimals")?;
+        let amt = decode_domain(AtomicAmount::parse_atomic_str(&amt_s))?;
+        let dec = decode_domain(amt.to_decimal(decs as u8))?;
+        asset_total = asset_total.checked_add(dec).unwrap_or(Decimal::MAX);
+        if row_chain.eq_ignore_ascii_case(target_chain) {
+            chain_total = chain_total.checked_add(dec).unwrap_or(Decimal::MAX);
+        }
+    }
+    Ok((chain_total, asset_total))
 }
 
 async fn enqueue_payout_webhook(
@@ -2137,6 +2642,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "005_hybrid_payouts_and_treasury",
         include_str!("../migrations/005_hybrid_payouts_and_treasury.sql"),
     ),
+    (
+        "006_security_hardening",
+        include_str!("../migrations/006_security_hardening.sql"),
+    ),
 ];
 
 async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -2150,15 +2659,16 @@ async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .await?;
 
     for &(version, sql) in MIGRATIONS {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let applied: Option<String> =
             sqlx::query_scalar("SELECT version FROM _rivo_migrations WHERE version = ?")
                 .bind(version)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *tx)
                 .await?;
         if applied.is_some() {
+            tx.commit().await?;
             continue;
         }
-        let mut tx = pool.begin().await?;
         sqlx::raw_sql(sql).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO _rivo_migrations (version, applied_at) VALUES (?, ?)")
             .bind(version)
@@ -2225,6 +2735,7 @@ fn row_to_invoice(r: sqlx::sqlite::SqliteRow) -> Result<Invoice, sqlx::Error> {
         resolved_at: r.try_get("resolved_at")?,
         resolved_note: r.try_get("resolved_note")?,
         refund_tx_hash: r.try_get("refund_tx_hash")?,
+        cancelled_at: r.try_get("cancelled_at").ok().flatten(),
         expires_at: r.try_get("expires_at")?,
         watch_until: r.try_get("watch_until")?,
         created_at: r.try_get("created_at")?,
@@ -2424,6 +2935,7 @@ mod tests {
             resolved_at: None,
             resolved_note: None,
             refund_tx_hash: None,
+            cancelled_at: None,
             expires_at: 10_000,
             watch_until: 90_000,
             created_at: 100,
@@ -2440,6 +2952,7 @@ mod tests {
             block_hash: None,
             confirmations: 1,
             is_confirmed: false,
+            stealth_key: None,
         };
         let (inv1, _) = db
             .apply_observations_and_transition(&inv, &[t1], true, 200, 50)
@@ -2465,6 +2978,7 @@ mod tests {
             block_hash: None,
             confirmations: 6,
             is_confirmed: true,
+            stealth_key: None,
         };
         let (inv_paid, _) = db
             .apply_observations_and_transition(&inv_reorg, &[t2], true, 500, 50)
@@ -2610,6 +3124,7 @@ mod tests {
             resolved_at: None,
             resolved_note: None,
             refund_tx_hash: None,
+            cancelled_at: None,
             expires_at: 10_000,
             watch_until: 90_000,
             created_at: 100,
@@ -2619,7 +3134,7 @@ mod tests {
         assert_eq!(db.count_active_invoices(Network::Testnet).await.unwrap(), 1);
 
         // Cancel pending invoice
-        let cancelled = match db.cancel_invoice(&inv.id, 200).await.unwrap() {
+        let cancelled = match db.cancel_invoice(Network::Testnet, &inv.id, 200).await.unwrap() {
             CancelOutcome::Cancelled {
                 invoice,
                 webhook_queued,
@@ -2630,6 +3145,7 @@ mod tests {
             _ => panic!("expected cancellation to succeed"),
         };
         assert_eq!(cancelled.status, InvoiceStatus::Cancelled);
+        assert_eq!(cancelled.cancelled_at, Some(200));
         assert_eq!(db.count_active_invoices(Network::Testnet).await.unwrap(), 0);
 
         // Still watchable during grace window!
@@ -2648,6 +3164,7 @@ mod tests {
             block_hash: Some("0xblk".into()),
             confirmations: 6,
             is_confirmed: true,
+            stealth_key: None,
         };
         let (late, ev) = db
             .apply_observations_and_transition(&cancelled, &[t], true, 400, 50)
@@ -2658,7 +3175,13 @@ mod tests {
 
         // Resolve exception
         let resolved = db
-            .resolve_exception(&inv.id, "refunded to buyer", Some("0xrefund123"), 500)
+            .resolve_exception(
+                Network::Testnet,
+                &inv.id,
+                "refunded to buyer",
+                Some("0xrefund123"),
+                500,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -2836,7 +3359,7 @@ mod tests {
         let mut sol_draft = make_draft("pay_sol_1", 1_000_000);
         sol_draft.chain = Chain::Sol;
         sol_draft.asset = "USDC".into();
-        sol_draft.to_address = "11111111111111111111111111111111".into();
+        sol_draft.to_address = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA".into();
         sol_draft.created_at = 4000;
         sol_draft.updated_at = 4000;
         db.create_payout_checked(sol_draft, &open_policy)
@@ -2850,5 +3373,262 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(sol_leased.id, "pay_sol_1");
+    }
+
+    #[tokio::test]
+    async fn security_hardening_tx_hash_case_burning_bug_cross_chain_cap_and_over_refund() {
+        let db = Storage::connect("sqlite::memory:").await.unwrap();
+
+        // 1. Case-insensitive hex tx_hash dedup prevents 2x crediting 0xABCD vs 0xabcd
+        let mut inv = Invoice {
+            id: "inv_case".into(),
+            idempotency_key: None,
+            external_id: None,
+            network: Network::Testnet,
+            chain: Chain::Eth,
+            asset: "USDT".into(),
+            contract: Some("0x1111111111111111111111111111111111111111".into()),
+            decimals: 6,
+            fiat_currency: Some("USD".into()),
+            fiat_amount: Some("10.00".into()),
+            locked_rate: Some("1".into()),
+            expected_atomic: AtomicAmount(10_000_000),
+            received_atomic: AtomicAmount::ZERO,
+            confirmed_atomic: AtomicAmount::ZERO,
+            deposit_address: "0x2222222222222222222222222222222222222222".into(),
+            watch_address: "0x2222222222222222222222222222222222222222".into(),
+            payment_ref: None,
+            payment_uri: String::new(),
+            sol_mode: None,
+            address_mode: AddressMode::Derived,
+            derivation_index: Some(1),
+            required_confirmations: 2,
+            current_confirmations: 0,
+            status: InvoiceStatus::Pending,
+            webhook_url: None,
+            return_url: None,
+            metadata: None,
+            resolved_at: None,
+            resolved_note: None,
+            refund_tx_hash: None,
+            cancelled_at: None,
+            expires_at: 2000,
+            watch_until: 5000,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        db.insert_invoice(&inv).await.unwrap();
+        let (res1_inv, _) = db
+            .apply_observations_and_transition(
+                &inv,
+                &[ObservedTransfer {
+                    tx_hash: "0xABCD1234".into(),
+                    output_index: 0,
+                    amount: AtomicAmount(5_000_000),
+                    block_height: Some(100),
+                    block_hash: Some("0xblk".into()),
+                    confirmations: 2,
+                    is_confirmed: true,
+                    stealth_key: None,
+                }],
+                false,
+                1100,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res1_inv.confirmed_atomic, AtomicAmount(5_000_000));
+        let (res2_inv, _) = db
+            .apply_observations_and_transition(
+                &res1_inv,
+                &[ObservedTransfer {
+                    tx_hash: "0xabcd1234".into(),
+                    output_index: 0,
+                    amount: AtomicAmount(5_000_000),
+                    block_height: Some(100),
+                    block_hash: Some("0xblk".into()),
+                    confirmations: 3,
+                    is_confirmed: true,
+                    stealth_key: None,
+                }],
+                false,
+                1110,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res2_inv.confirmed_atomic,
+            AtomicAmount(5_000_000),
+            "uppercase and lowercase hex tx_hash must deduplicate to a single payment"
+        );
+
+        // 2. Monero Burning Bug: duplicate stealth_key across two tx_hashes/invoices only credits once
+        inv.id = "inv_xmr_1".into();
+        inv.chain = Chain::Xmr;
+        inv.asset = "XMR".into();
+        inv.contract = None;
+        inv.decimals = 12;
+        inv.expected_atomic = AtomicAmount(1_000_000_000_000);
+        inv.deposit_address = "8xmraddr1".into();
+        inv.watch_address = "8xmraddr1".into();
+        inv.derivation_index = Some(1);
+        db.insert_invoice(&inv).await.unwrap();
+
+        let (xmr_inv, _) = db
+            .apply_observations_and_transition(
+                &inv,
+                &[
+                    ObservedTransfer {
+                        tx_hash: "xmrtx1:0".into(),
+                        output_index: 0,
+                        amount: AtomicAmount(600_000_000_000),
+                        block_height: Some(200),
+                        block_hash: None,
+                        confirmations: 10,
+                        is_confirmed: true,
+                        stealth_key: Some("deadbeef".repeat(8)),
+                    },
+                    ObservedTransfer {
+                        tx_hash: "xmrtx2:0".into(),
+                        output_index: 0,
+                        amount: AtomicAmount(600_000_000_000),
+                        block_height: Some(201),
+                        block_hash: None,
+                        confirmations: 10,
+                        is_confirmed: true,
+                        stealth_key: Some("deadbeef".repeat(8)),
+                    },
+                ],
+                false,
+                1201,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            xmr_inv.confirmed_atomic,
+            AtomicAmount(600_000_000_000),
+            "reused Monero one-time output stealth key must only be credited once"
+        );
+
+        // 3. Cross-chain asset-wide daily payout cap (ETH 6-dec USDT + BSC 18-dec USDT <= 100)
+        let mut policy = PayoutPolicy::default();
+        policy.max_daily_amount.insert("USDT".into(), "100".into());
+        policy
+            .auto_approve_max_amount
+            .insert("USDT".into(), "100".into());
+        let make_payout = |id: &str, chain: Chain, decimals: u8, amt: u128, kind: PayoutKind, invoice_id: Option<String>, ts: i64| Payout {
+            id: id.into(),
+            idempotency_key: None,
+            external_id: None,
+            invoice_id,
+            network: Network::Testnet,
+            chain,
+            asset: "USDT".into(),
+            contract: Some("0x1111111111111111111111111111111111111111".into()),
+            decimals,
+            kind,
+            to_address: "0x3333333333333333333333333333333333333333".into(),
+            amount_atomic: AtomicAmount(amt),
+            status: PayoutStatus::PendingApproval,
+            policy_decision: None,
+            approved_by: None,
+            approved_at: None,
+            rejected_reason: None,
+            lease_owner: None,
+            lease_token: None,
+            lease_expires_at: None,
+            tx_hash: None,
+            fee_atomic: None,
+            error_message: None,
+            attempts: 0,
+            webhook_url: None,
+            metadata: None,
+            created_at: ts,
+            updated_at: ts,
+        };
+        let eth_usdt = make_payout(
+            "pay_xchain_eth",
+            Chain::Eth,
+            6,
+            60_000_000,
+            PayoutKind::Withdrawal,
+            None,
+            5000,
+        );
+        assert!(db.create_payout_checked(eth_usdt, &policy).await.unwrap().is_ok());
+
+        let bsc_usdt = make_payout(
+            "pay_xchain_bsc",
+            Chain::Bsc,
+            18,
+            50_000_000_000_000_000_000, // 50 USDT -> 110 > 100
+            PayoutKind::Withdrawal,
+            None,
+            5001,
+        );
+        let bsc_err = db
+            .create_payout_checked(bsc_usdt, &policy)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            bsc_err.contains("daily cap"),
+            "expected cross-chain daily cap error, got: {bsc_err}"
+        );
+
+        // 4. Over-refund beyond invoice confirmed_atomic must be rejected
+        let over_refund = make_payout(
+            "pay_over_refund",
+            Chain::Eth,
+            6,
+            9_000_000, // invoice only has 5_000_000 confirmed!
+            PayoutKind::Refund,
+            Some("inv_case".into()),
+            5002,
+        );
+        let refund_err = db
+            .create_payout_checked(over_refund, &policy)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(refund_err.contains("exceeds"), "expected over-refund error, got: {refund_err}");
+
+        // 5. Unprefixed 64-hex EVM hash canonicalizes identically to 0x-prefixed form
+        let h64 = "AB".repeat(32);
+        assert_eq!(
+            canonicalize_tx_hash(Chain::Eth, &h64),
+            canonicalize_tx_hash(Chain::Eth, &format!("0x{h64}"))
+        );
+
+        // 6. Manual exception resolution with refund_tx_hash blocks subsequent automated refund payout
+        db.resolve_exception(
+            Network::Testnet,
+            "inv_case",
+            "manual cold refund",
+            Some("0xmanual_refund_tx"),
+            5005,
+        )
+        .await
+        .unwrap();
+        let dup_after_manual = make_payout(
+            "pay_dup_manual_refund",
+            Chain::Eth,
+            6,
+            1_000_000,
+            PayoutKind::Refund,
+            Some("inv_case".into()),
+            5006,
+        );
+        let manual_err = db
+            .create_payout_checked(dup_after_manual, &policy)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            manual_err.contains("already refunded"),
+            "expected manual refund block error, got: {manual_err}"
+        );
     }
 }

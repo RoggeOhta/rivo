@@ -1,8 +1,9 @@
 use crate::domain::{DomainError, Network};
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tiny_keccak::{Hasher, Keccak};
+use zeroize::Zeroize;
 
 const MONERO_B58_ALPHABET: &[u8; 58] =
     b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -19,6 +20,13 @@ pub struct XmrViewKeys {
     pub public_spend: EdwardsPoint,
     pub private_view: Scalar,
     pub private_view_bytes: [u8; 32],
+}
+
+impl Drop for XmrViewKeys {
+    fn drop(&mut self) {
+        self.private_view.zeroize();
+        self.private_view_bytes.zeroize();
+    }
 }
 
 impl XmrViewKeys {
@@ -95,12 +103,14 @@ pub struct MatchedXmrOutput {
     pub invoice_id: String,
     pub output_index: i64,
     pub amount_piconero: u64,
+    pub target_key: [u8; 32],
 }
 
-/// Parse Monero `tx_extra` to extract the primary tx public key R (tag 0x01) and additional public keys (tag 0x04)
-pub fn parse_tx_extra_pubkeys(extra: &[u8]) -> (Option<[u8; 32]>, Vec<[u8; 32]>) {
-    let mut primary: Option<[u8; 32]> = None;
+/// Parse Monero `tx_extra` to extract all primary tx public keys R (tag 0x01, bounded to 16) and additional public keys (tag 0x04)
+pub fn parse_tx_extra_pubkeys(extra: &[u8]) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
+    let mut primaries: Vec<[u8; 32]> = Vec::new();
     let mut additional: Vec<[u8; 32]> = Vec::new();
+    let mut seen_additional_tag = false;
     let mut i = 0;
 
     while i < extra.len() {
@@ -118,10 +128,12 @@ pub fn parse_tx_extra_pubkeys(extra: &[u8]) -> (Option<[u8; 32]>, Vec<[u8; 32]>)
                 if i + 32 > extra.len() {
                     break;
                 }
-                if primary.is_none() {
+                if primaries.len() < 16 {
                     let mut pk = [0u8; 32];
                     pk.copy_from_slice(&extra[i..i + 32]);
-                    primary = Some(pk);
+                    if !primaries.contains(&pk) {
+                        primaries.push(pk);
+                    }
                 }
                 i += 32;
             }
@@ -133,6 +145,7 @@ pub fn parse_tx_extra_pubkeys(extra: &[u8]) -> (Option<[u8; 32]>, Vec<[u8; 32]>)
                 i = next.saturating_add(len as usize);
             }
             // TX_EXTRA_TAG_ADDITIONAL_PUBKEYS (varint count + count * 32 bytes)
+            // Matches official Monero `wallet2`: accept ONLY the first `0x04` tag and reject truncated fields.
             0x04 => {
                 let Some((count, mut next)) = read_varint(extra, i) else {
                     break;
@@ -140,23 +153,32 @@ pub fn parse_tx_extra_pubkeys(extra: &[u8]) -> (Option<[u8; 32]>, Vec<[u8; 32]>)
                 if count > 4096 {
                     break;
                 }
-                for _ in 0..count {
-                    if next + 32 > extra.len() {
-                        next = extra.len();
-                        break;
-                    }
-                    let mut pk = [0u8; 32];
-                    pk.copy_from_slice(&extra[next..next + 32]);
-                    additional.push(pk);
-                    next += 32;
+                let Some(byte_len) = (count as usize).checked_mul(32) else {
+                    break;
+                };
+                let Some(end) = next.checked_add(byte_len) else {
+                    break;
+                };
+                if end > extra.len() {
+                    // Truncated `0x04` tag: reject cleanly instead of accepting partial pubkeys
+                    break;
                 }
-                i = next;
+                if !seen_additional_tag {
+                    seen_additional_tag = true;
+                    for _ in 0..count {
+                        let mut pk = [0u8; 32];
+                        pk.copy_from_slice(&extra[next..next + 32]);
+                        additional.push(pk);
+                        next += 32;
+                    }
+                }
+                i = end;
             }
             _ => break,
         }
     }
 
-    (primary, additional)
+    (primaries, additional)
 }
 
 /// Scan all outputs of a Monero transaction using the merchant Private View Key (with HF15 View Tag pruning, RingCT amount decryption, and Pedersen commitment verification)
@@ -166,27 +188,43 @@ pub fn scan_tx_outputs(
     outputs: &[ParsedOutput<'_>],
     watched_spend_keys: &HashMap<[u8; 32], String>,
 ) -> Vec<MatchedXmrOutput> {
+    scan_tx_outputs_with_vout_count(keys, extra, outputs, outputs.len(), watched_spend_keys)
+}
+
+/// Same as `scan_tx_outputs` but takes the original unfiltered `total_vouts` length so skipped
+/// outputs can never misalign `additional_pubkeys` indexing or trigger an out-of-bounds panic.
+pub fn scan_tx_outputs_with_vout_count(
+    keys: &XmrViewKeys,
+    extra: &[u8],
+    outputs: &[ParsedOutput<'_>],
+    total_vouts: usize,
+    watched_spend_keys: &HashMap<[u8; 32], String>,
+) -> Vec<MatchedXmrOutput> {
     if watched_spend_keys.is_empty() || outputs.is_empty() {
         return Vec::new();
     }
 
-    let (primary_r, additional_rs) = parse_tx_extra_pubkeys(extra);
-    let primary_derivation = primary_r.and_then(|r| compute_derivation(&r, &keys.private_view));
-    let use_additional = additional_rs.len() == outputs.len();
+    let (primary_rs, additional_rs) = parse_tx_extra_pubkeys(extra);
+    let primary_derivations: Vec<[u8; 32]> = primary_rs
+        .iter()
+        .filter_map(|r| compute_derivation(r, &keys.private_view))
+        .collect();
+    let use_additional = additional_rs.len() == total_vouts;
 
     let h_point = CompressedEdwardsY(MONERO_H_BYTES)
         .decompress()
         .expect("canonical Monero H point is valid");
 
     let mut matches = Vec::new();
+    // Intra-transaction Burning Bug guard: never credit two outputs sharing the same one-time stealth key P
+    let mut seen_target_keys: HashSet<[u8; 32]> = HashSet::new();
 
     for out in outputs {
-        let mut candidate_derivations = Vec::with_capacity(2);
-        if let Some(d) = primary_derivation {
-            candidate_derivations.push(d);
-        }
+        let mut candidate_derivations = Vec::with_capacity(primary_derivations.len() + 1);
+        candidate_derivations.extend_from_slice(&primary_derivations);
         if use_additional
-            && let Some(d) = compute_derivation(&additional_rs[out.index], &keys.private_view)
+            && let Some(add_r) = additional_rs.get(out.index)
+            && let Some(d) = compute_derivation(add_r, &keys.private_view)
         {
             candidate_derivations.push(d);
         }
@@ -213,9 +251,8 @@ pub fn scan_tx_outputs(
                 continue;
             };
 
-            let amount = if out.plain_amount > 0 {
-                out.plain_amount
-            } else if matches!(out.rct_type, 4..=6) {
+            // Strictly require RingCT v2 outputs with verified Pedersen commitments (rejects coinbase / non-RingCT plain amounts)
+            let amount = if out.plain_amount == 0 && matches!(out.rct_type, 4..=6) {
                 let (Some(enc8), Some(out_pk)) = (out.encrypted_amount8, out.commitment) else {
                     continue;
                 };
@@ -234,11 +271,12 @@ pub fn scan_tx_outputs(
                 continue;
             };
 
-            if amount > 0 {
+            if amount > 0 && seen_target_keys.insert(out.target_key) {
                 matches.push(MatchedXmrOutput {
                     invoice_id: invoice_id.clone(),
                     output_index: out.index as i64,
                     amount_piconero: amount,
+                    target_key: out.target_key,
                 });
                 break;
             }
@@ -495,5 +533,28 @@ mod tests {
             _marker: std::marker::PhantomData,
         }];
         assert!(scan_tx_outputs(&keys, &extra, &bad_outputs, &watched).is_empty());
+    }
+
+    #[test]
+    fn tx_extra_parser_accepts_only_first_0x04_tag_and_rejects_truncated_0x04() {
+        // Two 0x04 tags (count=1 each): must only return the FIRST tag's key (matches official wallet2)
+        let mut two_tags = Vec::new();
+        two_tags.push(0x04);
+        two_tags.push(1);
+        two_tags.extend_from_slice(&[0x11u8; 32]);
+        two_tags.push(0x04);
+        two_tags.push(1);
+        two_tags.extend_from_slice(&[0x22u8; 32]);
+        let (_, add1) = parse_tx_extra_pubkeys(&two_tags);
+        assert_eq!(add1.len(), 1);
+        assert_eq!(add1[0], [0x11u8; 32]);
+
+        // Truncated 0x04 tag (claims count=2 but only 32 bytes present): must return 0 additional keys
+        let mut trunc = Vec::new();
+        trunc.push(0x04);
+        trunc.push(2);
+        trunc.extend_from_slice(&[0x33u8; 32]);
+        let (_, add2) = parse_tx_extra_pubkeys(&trunc);
+        assert!(add2.is_empty(), "truncated 0x04 tag must be rejected");
     }
 }

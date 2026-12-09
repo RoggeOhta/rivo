@@ -51,6 +51,7 @@ pub enum PayoutStatus {
     Approved,
     Leased,
     Broadcasted,
+    BroadcastUncertain,
     Confirmed,
     Failed,
     Rejected,
@@ -64,6 +65,7 @@ impl PayoutStatus {
             Self::Approved => "approved",
             Self::Leased => "leased",
             Self::Broadcasted => "broadcasted",
+            Self::BroadcastUncertain => "broadcast_uncertain",
             Self::Confirmed => "confirmed",
             Self::Failed => "failed",
             Self::Rejected => "rejected",
@@ -88,6 +90,7 @@ impl PayoutStatus {
                 | Self::Approved
                 | Self::Leased
                 | Self::Broadcasted
+                | Self::BroadcastUncertain
                 | Self::Confirmed
         )
     }
@@ -108,6 +111,7 @@ impl FromStr for PayoutStatus {
             "approved" => Ok(Self::Approved),
             "leased" => Ok(Self::Leased),
             "broadcasted" => Ok(Self::Broadcasted),
+            "broadcast_uncertain" => Ok(Self::BroadcastUncertain),
             "confirmed" => Ok(Self::Confirmed),
             "failed" => Ok(Self::Failed),
             "rejected" => Ok(Self::Rejected),
@@ -128,6 +132,8 @@ pub enum PayoutWebhookEventType {
     PayoutApproved,
     #[serde(rename = "payout.broadcasted")]
     PayoutBroadcasted,
+    #[serde(rename = "payout.broadcast_uncertain")]
+    PayoutBroadcastUncertain,
     #[serde(rename = "payout.confirmed")]
     PayoutConfirmed,
     #[serde(rename = "payout.failed")]
@@ -144,6 +150,7 @@ impl PayoutWebhookEventType {
             Self::PayoutCreated => "payout.created",
             Self::PayoutApproved => "payout.approved",
             Self::PayoutBroadcasted => "payout.broadcasted",
+            Self::PayoutBroadcastUncertain => "payout.broadcast_uncertain",
             Self::PayoutConfirmed => "payout.confirmed",
             Self::PayoutFailed => "payout.failed",
             Self::PayoutRejected => "payout.rejected",
@@ -234,7 +241,16 @@ impl PayoutPolicy {
             ("max_daily_amount", &self.max_daily_amount),
             ("auto_approve_max_amount", &self.auto_approve_max_amount),
         ] {
+            let mut seen_canonical = std::collections::HashSet::new();
             for (k, v) in map {
+                let canon_k = canonicalize_policy_limit_key(k).map_err(|msg| {
+                    DomainError::InvalidInput(format!("invalid payout policy {name} key '{k}': {msg}"))
+                })?;
+                if !seen_canonical.insert(canon_k.clone()) {
+                    return Err(DomainError::InvalidInput(format!(
+                        "duplicate canonical payout policy key '{canon_k}' in {name}"
+                    )));
+                }
                 let trimmed = v.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -307,6 +323,18 @@ pub enum PolicyViolation {
     },
     #[error("invalid policy limit value for {asset}: {raw}")]
     InvalidPolicyLimit { asset: String, raw: String },
+    #[error("asset {asset} on chain {chain} is missing a required {cap_kind} policy cap")]
+    MissingRequiredCap {
+        chain: Chain,
+        asset: String,
+        cap_kind: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitScope {
+    ChainQualified,
+    AssetWide,
 }
 
 pub fn is_signable_chain(chain: Chain) -> bool {
@@ -319,59 +347,142 @@ pub fn validate_chain_address(chain: Chain, addr: &str) -> bool {
     } else if chain == Chain::Tron {
         crate::crypto::validate_tron_address(addr)
     } else if chain == Chain::Sol {
-        crate::crypto::validate_sol_address(addr)
+        crate::crypto::validate_sol_payout_address(addr)
     } else {
         false
     }
 }
 
-fn address_matches(chain: Chain, a: &str, b: &str) -> bool {
-    if chain.is_evm() {
-        a.trim().eq_ignore_ascii_case(b.trim())
+fn address_matches(chain: Chain, allowed: &str, candidate: &str) -> bool {
+    let trimmed = allowed.trim();
+    // Optional chain-scoped allowlist syntax: `"eth:0x..."`, `"polygon:0x..."`, `"tron:T..."`, `"sol:..."`
+    let target = if let Some((prefix, rest)) = trimmed.split_once(':') {
+        if let Ok(scoped_chain) = Chain::from_str(prefix.trim()) {
+            if scoped_chain != chain {
+                return false;
+            }
+            rest.trim()
+        } else {
+            trimmed
+        }
     } else {
-        a.trim() == b.trim()
+        trimmed
+    };
+    if chain.is_evm() {
+        target.eq_ignore_ascii_case(candidate.trim())
+    } else {
+        target == candidate.trim()
     }
 }
 
-fn lookup_asset_limit(
+fn canonicalize_policy_limit_key(raw: &str) -> Result<String, String> {
+    if raw != raw.trim() || raw.is_empty() {
+        return Err("must be non-empty without leading or trailing whitespace".into());
+    }
+    if let Some((prefix, sym)) = raw.split_once(':') {
+        let chain = Chain::from_str(prefix)
+            .map_err(|_| format!("unknown chain prefix '{prefix}'"))?;
+        if sym != sym.trim() || sym.is_empty() || sym.contains(':') {
+            return Err(format!("invalid asset symbol '{sym}'"));
+        }
+        Ok(format!("{}:{}", chain.as_str(), sym.to_ascii_uppercase()))
+    } else {
+        Ok(raw.to_ascii_uppercase())
+    }
+}
+
+fn parse_policy_limit_entry(
+    raw: &str,
+    asset: &str,
+    decimals: u8,
+) -> Result<Option<(AtomicAmount, Decimal, String)>, PolicyViolation> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let dec = Decimal::from_str(trimmed).map_err(|_| PolicyViolation::InvalidPolicyLimit {
+        asset: asset.to_string(),
+        raw: trimmed.to_string(),
+    })?;
+    if dec < Decimal::ZERO {
+        return Err(PolicyViolation::InvalidPolicyLimit {
+            asset: asset.to_string(),
+            raw: trimmed.to_string(),
+        });
+    }
+    let atomic = AtomicAmount::parse_decimal_floor(trimmed, decimals).map_err(|_| {
+        PolicyViolation::InvalidPolicyLimit {
+            asset: asset.to_string(),
+            raw: trimmed.to_string(),
+        }
+    })?;
+    Ok(Some((atomic, dec, trimmed.to_string())))
+}
+
+type ParsedPolicyLimit = (AtomicAmount, Decimal, String);
+
+/// Looks up BOTH any chain-qualified limit (`"eth:USDT"`) AND any asset-wide limit (`"USDT"`),
+/// matching chain aliases canonically and trimming asset whitespace.
+fn lookup_both_asset_limits(
     map: &HashMap<String, String>,
     chain: Chain,
     asset: &str,
     decimals: u8,
-) -> Result<Option<(AtomicAmount, String)>, PolicyViolation> {
-    // Support both chain-qualified keys ("eth:USDT") and asset-wide keys ("USDT")
-    let qualified = format!("{}:{}", chain.as_str(), asset.to_ascii_uppercase());
-    let plain = asset.to_ascii_uppercase();
-    let raw_opt = map
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(&qualified))
-        .or_else(|| map.iter().find(|(k, _)| k.eq_ignore_ascii_case(&plain)))
-        .map(|(_, v)| v.trim().to_string());
+) -> Result<(Option<ParsedPolicyLimit>, Option<ParsedPolicyLimit>), PolicyViolation> {
+    let plain = asset.trim().to_ascii_uppercase();
+    let qualified = format!("{}:{}", chain.as_str(), plain);
+    let mut chain_match: Option<(AtomicAmount, Decimal, String)> = None;
+    let mut wide_match: Option<(AtomicAmount, Decimal, String)> = None;
 
-    let Some(raw) = raw_opt else {
-        return Ok(None);
-    };
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    let dec = Decimal::from_str(&raw).map_err(|_| PolicyViolation::InvalidPolicyLimit {
-        asset: plain.clone(),
-        raw: raw.clone(),
-    })?;
-    if dec < Decimal::ZERO {
-        return Err(PolicyViolation::InvalidPolicyLimit { asset: plain, raw });
-    }
-    let atomic = if dec.is_zero() {
-        AtomicAmount::ZERO
-    } else {
-        AtomicAmount::parse_decimal_ceil(&raw, decimals).map_err(|_| {
-            PolicyViolation::InvalidPolicyLimit {
-                asset: plain,
-                raw: raw.clone(),
+    for (k, v) in map {
+        let Ok(canon) = canonicalize_policy_limit_key(k.trim()) else {
+            continue;
+        };
+        if canon == qualified {
+            if let Some(parsed) = parse_policy_limit_entry(v, &plain, decimals)? {
+                chain_match = Some(match chain_match {
+                    Some(prev) if prev.1 <= parsed.1 => prev,
+                    _ => parsed,
+                });
             }
-        })?
-    };
-    Ok(Some((atomic, raw)))
+        } else if canon == plain
+            && let Some(parsed) = parse_policy_limit_entry(v, &plain, decimals)?
+        {
+            wide_match = Some(match wide_match {
+                Some(prev) if prev.1 <= parsed.1 => prev,
+                _ => parsed,
+            });
+        }
+    }
+    Ok((chain_match, wide_match))
+}
+
+/// Returns whether the configured `max_daily_amount` rule for `(chain, asset)` has a chain-scoped or asset-wide cap.
+pub fn daily_limit_scope(policy: &PayoutPolicy, chain: Chain, asset: &str) -> Option<LimitScope> {
+    let plain = asset.trim().to_ascii_uppercase();
+    let qualified = format!("{}:{}", chain.as_str(), plain);
+    let mut has_chain = false;
+    let mut has_wide = false;
+    for (k, v) in &policy.max_daily_amount {
+        if v.trim().is_empty() {
+            continue;
+        }
+        let Ok(canon) = canonicalize_policy_limit_key(k.trim()) else {
+            continue;
+        };
+        if canon == qualified {
+            has_chain = true;
+        } else if canon == plain {
+            has_wide = true;
+        }
+    }
+    if has_wide {
+        Some(LimitScope::AssetWide)
+    } else if has_chain {
+        Some(LimitScope::ChainQualified)
+    } else {
+        None
+    }
 }
 
 /// Pure policy evaluator (0 I/O). Validates destination, chain, kind, single cap, daily cap,
@@ -387,6 +498,71 @@ pub fn evaluate_payout_policy(
     amount_atomic: AtomicAmount,
     daily_spent_atomic: AtomicAmount,
 ) -> Result<PolicyApprovalOutcome, PolicyViolation> {
+    let daily_spent_decimal = daily_spent_atomic.to_decimal(decimals).map_err(|_| {
+        PolicyViolation::InvalidPolicyLimit {
+            asset: asset.trim().to_ascii_uppercase(),
+            raw: daily_spent_atomic.0.to_string(),
+        }
+    })?;
+    evaluate_payout_policy_dual_decimal(
+        policy,
+        chain,
+        asset,
+        decimals,
+        kind,
+        to_address,
+        amount_atomic,
+        daily_spent_decimal,
+        daily_spent_decimal,
+        false,
+    )
+}
+
+/// Extended pure policy evaluator (single 24h spend value; delegates to dual-scope evaluator).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_payout_policy_decimal(
+    policy: &PayoutPolicy,
+    chain: Chain,
+    asset: &str,
+    decimals: u8,
+    kind: PayoutKind,
+    to_address: &str,
+    amount_atomic: AtomicAmount,
+    daily_spent_decimal: Decimal,
+    require_explicit_caps: bool,
+) -> Result<PolicyApprovalOutcome, PolicyViolation> {
+    evaluate_payout_policy_dual_decimal(
+        policy,
+        chain,
+        asset,
+        decimals,
+        kind,
+        to_address,
+        amount_atomic,
+        daily_spent_decimal,
+        daily_spent_decimal,
+        require_explicit_caps,
+    )
+}
+
+/// Authoritative dual-scope pure policy evaluator: enforces BOTH any chain-qualified cap
+/// (`"eth:USDT"` against `daily_chain_spent_decimal`) AND any asset-wide cap (`"USDT"` against
+/// `daily_asset_spent_decimal`) whenever both are configured, so a chain-scoped cap can never
+/// disable or bypass a global asset-wide cap.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_payout_policy_dual_decimal(
+    policy: &PayoutPolicy,
+    chain: Chain,
+    asset: &str,
+    decimals: u8,
+    kind: PayoutKind,
+    to_address: &str,
+    amount_atomic: AtomicAmount,
+    daily_chain_spent_decimal: Decimal,
+    daily_asset_spent_decimal: Decimal,
+    require_explicit_caps: bool,
+) -> Result<PolicyApprovalOutcome, PolicyViolation> {
+    let asset_upper = asset.trim().to_ascii_uppercase();
     if amount_atomic.0 == 0 {
         return Err(PolicyViolation::ZeroAmount);
     }
@@ -419,32 +595,78 @@ pub fn evaluate_payout_policy(
         ));
     }
 
-    if let Some((single_cap, limit_str)) =
-        lookup_asset_limit(&policy.max_single_amount, chain, asset, decimals)?
-        && amount_atomic > single_cap
-    {
-        return Err(PolicyViolation::ExceedsSingleLimit {
-            asset: asset.to_ascii_uppercase(),
-            amount: amount_atomic.format_decimal(decimals),
-            limit: limit_str,
+    let amount_dec = amount_atomic.to_decimal(decimals).map_err(|_| {
+        PolicyViolation::InvalidPolicyLimit {
+            asset: asset_upper.clone(),
+            raw: amount_atomic.0.to_string(),
+        }
+    })?;
+
+    // Enforce BOTH chain-qualified and asset-wide single-payout caps if present
+    let (single_chain, single_wide) =
+        lookup_both_asset_limits(&policy.max_single_amount, chain, &asset_upper, decimals)?;
+    if single_chain.is_none() && single_wide.is_none() && require_explicit_caps {
+        return Err(PolicyViolation::MissingRequiredCap {
+            chain,
+            asset: asset_upper,
+            cap_kind: "max_single_amount",
         });
     }
+    for cap in [single_chain, single_wide].into_iter().flatten() {
+        if amount_atomic > cap.0 {
+            return Err(PolicyViolation::ExceedsSingleLimit {
+                asset: asset_upper,
+                amount: amount_atomic.format_decimal(decimals),
+                limit: cap.2,
+            });
+        }
+    }
 
-    if let Some((daily_cap, limit_str)) =
-        lookup_asset_limit(&policy.max_daily_amount, chain, asset, decimals)?
-    {
-        let projected = daily_spent_atomic.saturating_add(amount_atomic);
-        if projected > daily_cap {
+    // Enforce BOTH chain-qualified and asset-wide 24h daily caps if present
+    let (daily_chain, daily_wide) =
+        lookup_both_asset_limits(&policy.max_daily_amount, chain, &asset_upper, decimals)?;
+    if daily_chain.is_none() && daily_wide.is_none() && require_explicit_caps {
+        return Err(PolicyViolation::MissingRequiredCap {
+            chain,
+            asset: asset_upper,
+            cap_kind: "max_daily_amount",
+        });
+    }
+    if let Some((_, cap_dec, limit_str)) = daily_chain {
+        let projected = daily_chain_spent_decimal
+            .checked_add(amount_dec)
+            .unwrap_or(Decimal::MAX);
+        if projected > cap_dec {
             return Err(PolicyViolation::ExceedsDailyLimit {
-                asset: asset.to_ascii_uppercase(),
-                projected: projected.format_decimal(decimals),
+                asset: format!("{}:{asset_upper}", chain.as_str()),
+                projected: projected.normalize().to_string(),
+                limit: limit_str,
+            });
+        }
+    }
+    if let Some((_, cap_dec, limit_str)) = daily_wide {
+        let projected = daily_asset_spent_decimal
+            .checked_add(amount_dec)
+            .unwrap_or(Decimal::MAX);
+        if projected > cap_dec {
+            return Err(PolicyViolation::ExceedsDailyLimit {
+                asset: asset_upper,
+                projected: projected.normalize().to_string(),
                 limit: limit_str,
             });
         }
     }
 
-    if let Some((auto_cap, _)) =
-        lookup_asset_limit(&policy.auto_approve_max_amount, chain, asset, decimals)?
+    // Auto-approve requires amount <= configured cap (if both chain & wide exist, use the stricter minimum)
+    let (auto_chain, auto_wide) =
+        lookup_both_asset_limits(&policy.auto_approve_max_amount, chain, &asset_upper, decimals)?;
+    let effective_auto = match (auto_chain, auto_wide) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a.0 } else { b.0 }),
+        (Some(a), None) => Some(a.0),
+        (None, Some(b)) => Some(b.0),
+        (None, None) => None,
+    };
+    if let Some(auto_cap) = effective_auto
         && amount_atomic <= auto_cap
     {
         return Ok(PolicyApprovalOutcome::AutoApproved);
@@ -527,5 +749,39 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, PolicyViolation::DestinationNotAllowlisted(_)));
+    }
+
+    #[test]
+    fn dual_scope_daily_cap_enforces_both_chain_and_global_limits_and_validates_keys() {
+        let mut policy = PayoutPolicy::default();
+        policy.max_daily_amount.insert("eth:USDT".into(), "500".into());
+        policy.max_daily_amount.insert("USDT".into(), "1000".into());
+        assert!(policy.validate().is_ok());
+
+        // 0 spent on ETH, 1000 already spent on BSC -> global 1000 USDT cap MUST block even 1 USDT on ETH!
+        let err = evaluate_payout_policy_dual_decimal(
+            &policy,
+            Chain::Eth,
+            "USDT",
+            6,
+            PayoutKind::Withdrawal,
+            "0x7169d38820dfd117c3fa1f22a697dba58d90ba06",
+            AtomicAmount(1_000_000),
+            Decimal::ZERO,
+            Decimal::from(1000),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PolicyViolation::ExceedsDailyLimit { .. }));
+
+        // Duplicate canonical keys (e.g. "ethereum:USDT" and "eth:USDT") rejected at startup
+        let mut dup = policy.clone();
+        dup.max_daily_amount.insert("ethereum:USDT".into(), "200".into());
+        assert!(dup.validate().is_err());
+
+        // Invalid chain prefix rejected at startup
+        let mut bad = PayoutPolicy::default();
+        bad.max_daily_amount.insert("nosuchchain:USDT".into(), "100".into());
+        assert!(bad.validate().is_err());
     }
 }

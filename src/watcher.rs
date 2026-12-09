@@ -92,7 +92,7 @@ pub async fn run_watcher_loop(ctx: Arc<WatcherContext>, mut shutdown: watch::Rec
                     continue;
                 };
                 let ctx_clone = ctx.clone();
-                handles.push(tokio::spawn(async move {
+                handles.push((chain, tokio::spawn(async move {
                     let (observations, scan_ok) = match adapter.check_invoices(&invs).await {
                         Ok(map) => (map, true),
                         Err(e) => {
@@ -135,10 +135,14 @@ pub async fn run_watcher_loop(ctx: Arc<WatcherContext>, mut shutdown: watch::Rec
                             }
                         }
                     }
-                }));
+                })));
             }
-            for h in handles {
-                let _ = h.await;
+            for (chain, h) in handles {
+                if let Err(join_err) = h.await {
+                    let msg = format!("chain watcher task panicked/aborted: {join_err}");
+                    warn!(chain = %chain, error = %msg, "watcher task failed");
+                    ctx.alerts.notify_chain_unhealthy(chain, &msg);
+                }
             }
         }
 

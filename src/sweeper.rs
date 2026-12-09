@@ -126,6 +126,39 @@ pub async fn run_sweep_cli(opts: SweepCommandOptions) -> Result<(), Box<dyn std:
         );
     }
 
+    // Verify per-URL network identity once up front so balance/fee/confirmation calls in sweeper
+    // NEVER hit a misconfigured wrong-network RPC endpoint!
+    let rpc_urls = if opts.chain.is_evm() {
+        let expected_id = opts
+            .chain
+            .evm_chain_id(cfg.server.network)
+            .ok_or_else(|| format!("unsupported EVM chain {}", opts.chain))?;
+        crate::tx_signer::evm::verify_evm_rpc_urls_chain_id(
+            &http,
+            &rpc_urls,
+            expected_id,
+            opts.chain,
+            cfg.server.network,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    } else if opts.chain == Chain::Tron {
+        crate::tx_signer::tron::verify_tron_api_urls_network(
+            &http,
+            &rpc_urls,
+            &cfg.chains.tron.api_key,
+            cfg.server.network,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    } else if opts.chain == Chain::Sol {
+        crate::tx_signer::sol::verify_sol_rpc_urls_network(&http, &rpc_urls, cfg.server.network)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        rpc_urls
+    };
+
     let mut seen_targets = HashSet::new();
     let mut items = Vec::new();
     let mut sweepable = 0usize;
@@ -167,6 +200,47 @@ pub async fn run_sweep_cli(opts: SweepCommandOptions) -> Result<(), Box<dyn std:
         let Some(deriv_idx) = row.derivation_index else {
             continue;
         };
+        // CRITICAL: Never trust `contract` or `decimals` blindly from an untrusted gateway `sweep.json`!
+        // Re-verify against the local authoritative `AppConfig::resolve_asset` to prevent malicious contract
+        // calls or `decimals = 0` dust-protection bypass draining `RIVO_GAS_FUNDER_KEY`.
+        let local_asset = match cfg.resolve_asset(row.chain, &row.asset) {
+            Ok(a) => a,
+            Err(e) => {
+                warn!(
+                    invoice_id = %row.invoice_id,
+                    chain = %row.chain,
+                    asset = %row.asset,
+                    error = %e,
+                    "skipping sweep row: asset is not enabled in local config"
+                );
+                failed += 1;
+                continue;
+            }
+        };
+        let contract_ok = match (&local_asset.contract, &row.contract) {
+            (None, None) => true,
+            (Some(exp), Some(got)) => {
+                if row.chain.is_evm() {
+                    exp.trim().eq_ignore_ascii_case(got.trim())
+                } else {
+                    exp.trim() == got.trim()
+                }
+            }
+            _ => false,
+        };
+        if !contract_ok || row.decimals != local_asset.decimals {
+            warn!(
+                invoice_id = %row.invoice_id,
+                asset = %row.asset,
+                expected_contract = ?local_asset.contract,
+                got_contract = ?row.contract,
+                expected_decimals = local_asset.decimals,
+                got_decimals = row.decimals,
+                "SECURITY: skipping sweep row with spoofed contract/decimals"
+            );
+            failed += 1;
+            continue;
+        }
         // Only lowercase EVM hex addresses; TRON and Solana Base58 addresses are case-sensitive!
         let dedup_key = if row.chain.is_evm() {
             (
@@ -196,6 +270,18 @@ pub async fn run_sweep_cli(opts: SweepCommandOptions) -> Result<(), Box<dyn std:
         )
         .await?;
 
+        // Refuse executing token sweeps (or gas-funder-sponsored native SOL sweeps) without an explicit
+        // `--min-amount` threshold so dust-attacked addresses cannot drain `RIVO_GAS_FUNDER_KEY`.
+        if opts.execute
+            && opts.min_amount.is_none()
+            && (row.contract.is_some() || (row.chain == Chain::Sol && gas_funder_key.is_some()))
+        {
+            return Err(format!(
+                "refusing to --execute {} sweep without explicit --min-amount threshold (prevents dust gas-funder drain)",
+                row.asset
+            )
+            .into());
+        }
         let min_atomic = match opts.min_amount.as_deref() {
             Some(s) => AtomicAmount::parse_decimal_ceil(s.trim(), row.decimals)?,
             None => AtomicAmount(1),
@@ -336,6 +422,11 @@ pub async fn run_sweep_cli(opts: SweepCommandOptions) -> Result<(), Box<dyn std:
     let json_out = serde_json::to_string_pretty(&report)?;
     if let Some(out_path) = opts.out_receipt {
         std::fs::write(&out_path, &json_out)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600));
+        }
         eprintln!("Wrote sweep report to {}", out_path.display());
     } else {
         println!("{json_out}");
@@ -369,6 +460,25 @@ async fn execute_single_sweep(
                     ))
                 })?;
                 let topup_amt = needed_gas.saturating_sub(cur_native).saturating_mul(120) / 100;
+                // Hard safety ceiling (0.05 native coin per address, 0.25 native coin cumulative per batch run)
+                // prevents a malicious RPC or dust-flooded sweep export from draining RIVO_GAS_FUNDER_KEY.
+                const MAX_EVM_TOPUP_WEI: u128 = 50_000_000_000_000_000;
+                const MAX_BATCH_EVM_TOPUP_WEI: u128 = 250_000_000_000_000_000;
+                static BATCH_EVM_TOPUP_WEI: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                if topup_amt > MAX_EVM_TOPUP_WEI {
+                    return Err(SignerError::Permanent(format!(
+                        "computed EVM gas top-up ({topup_amt} wei) exceeds per-address safety cap ({MAX_EVM_TOPUP_WEI} wei)"
+                    )));
+                }
+                let prev_total = u128::from(BATCH_EVM_TOPUP_WEI.load(std::sync::atomic::Ordering::Relaxed));
+                let new_total = prev_total.saturating_add(topup_amt);
+                if new_total > MAX_BATCH_EVM_TOPUP_WEI {
+                    return Err(SignerError::Permanent(format!(
+                        "cumulative EVM gas top-up ({new_total} wei) exceeds per-run safety cap ({MAX_BATCH_EVM_TOPUP_WEI} wei)"
+                    )));
+                }
+                BATCH_EVM_TOPUP_WEI.store(new_total as u64, std::sync::atomic::Ordering::Relaxed);
                 let topup_intent = TransferIntent {
                     chain: row.chain,
                     network: cfg.server.network,
@@ -448,6 +558,19 @@ async fn execute_single_sweep(
                         row.deposit_address, cur_trx
                     ))
                 })?;
+                let topup_sun = min_trx - cur_trx;
+                // Hard cumulative per-run ceiling (300 TRX) prevents dust-flooded TRC-20 sweep from draining RIVO_GAS_FUNDER_KEY
+                const MAX_BATCH_TRON_TOPUP_SUN: u64 = 300_000_000;
+                static BATCH_TRON_TOPUP_SUN: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let prev_sun = BATCH_TRON_TOPUP_SUN.load(std::sync::atomic::Ordering::Relaxed);
+                let new_sun = prev_sun.saturating_add(topup_sun as u64);
+                if new_sun > MAX_BATCH_TRON_TOPUP_SUN {
+                    return Err(SignerError::Permanent(format!(
+                        "cumulative TRON gas top-up ({new_sun} sun) exceeds per-run safety cap ({MAX_BATCH_TRON_TOPUP_SUN} sun)"
+                    )));
+                }
+                BATCH_TRON_TOPUP_SUN.store(new_sun, std::sync::atomic::Ordering::Relaxed);
                 let topup_intent = TransferIntent {
                     chain: Chain::Tron,
                     network: cfg.server.network,
@@ -455,7 +578,7 @@ async fn execute_single_sweep(
                     contract: None,
                     decimals: 6,
                     to_address: row.deposit_address.clone(),
-                    amount_atomic: AtomicAmount(min_trx - cur_trx),
+                    amount_atomic: AtomicAmount(topup_sun),
                 };
                 let receipt = sign_and_broadcast_tron(
                     http,
@@ -604,16 +727,17 @@ fn rpc_urls_from_app_config(cfg: &AppConfig, chain: Chain) -> Vec<String> {
 }
 
 fn load_gas_funder_key(chain: Chain) -> Result<Option<SecretKeyBytes>, SignerError> {
-    let Ok(val) = std::env::var("RIVO_GAS_FUNDER_KEY") else {
+    let Some(sec) = std::env::var("RIVO_GAS_FUNDER_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(SecretString::new)
+    else {
         return Ok(None);
     };
-    if val.trim().is_empty() {
-        return Ok(None);
-    }
     if chain == Chain::Sol {
-        Ok(Some(parse_sol_privkey(&val)?))
+        Ok(Some(parse_sol_privkey(sec.as_str())?))
     } else {
-        Ok(Some(parse_hex_privkey(&val)?))
+        Ok(Some(parse_hex_privkey(sec.as_str())?))
     }
 }
 

@@ -11,6 +11,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use tracing::warn;
 use uuid::Uuid;
 
 pub fn payout_routes() -> Router<AppState> {
@@ -31,6 +32,10 @@ pub fn payout_routes() -> Router<AppState> {
         .route(
             "/v1/signer/payouts/{id}/broadcasted",
             post(signer_report_broadcasted),
+        )
+        .route(
+            "/v1/signer/payouts/{id}/uncertain",
+            post(signer_report_broadcast_uncertain),
         )
         .route(
             "/v1/signer/payouts/{id}/confirmed",
@@ -174,6 +179,13 @@ struct SignerBroadcastedRequest {
 }
 
 #[derive(Deserialize)]
+struct SignerUncertainRequest {
+    lease_token: String,
+    tx_hash: Option<String>,
+    error_message: String,
+}
+
+#[derive(Deserialize)]
 struct SignerConfirmedRequest {
     lease_token: String,
     tx_hash: Option<String>,
@@ -213,21 +225,6 @@ async fn create_payout_core(
         return Err(ApiError::service_unavailable("payouts are disabled"));
     }
 
-    if let Some(ref key) = idempotency_key
-        && let Some(existing) = state
-            .storage
-            .find_payout_by_idempotency(key)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
-    {
-        if existing.network != state.cfg.server.network {
-            return Err(ApiError::conflict(
-                "idempotency_key already used on another network",
-            ));
-        }
-        return Ok((existing, false));
-    }
-
     let asset = state
         .cfg
         .resolve_asset(chain, asset_sym)
@@ -235,6 +232,32 @@ async fn create_payout_core(
 
     let amount_atomic = AtomicAmount::parse_decimal_ceil(amount_str.trim(), asset.decimals)
         .map_err(|e| ApiError::bad_request(format!("invalid payout amount: {e}")))?;
+
+    if let Some(ref key) = idempotency_key
+        && let Some(existing) = state
+            .storage
+            .find_payout_by_idempotency(state.cfg.server.network, key)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        let same_dest = if existing.chain.is_evm() {
+            existing.to_address.eq_ignore_ascii_case(to_address.trim())
+        } else {
+            existing.to_address == to_address.trim()
+        };
+        if existing.chain != chain
+            || !existing.asset.eq_ignore_ascii_case(&asset.symbol)
+            || existing.kind != kind
+            || existing.amount_atomic != amount_atomic
+            || existing.invoice_id != invoice_id
+            || !same_dest
+        {
+            return Err(ApiError::conflict(
+                "Idempotency-Key was already used with different payout parameters",
+            ));
+        }
+        return Ok((existing, false));
+    }
 
     if let Some(ref url) = webhook_url {
         let policy = state.cfg.server.webhook_ssrf_policy();
@@ -292,17 +315,42 @@ async fn create_payout_core(
     {
         Ok(Ok(p)) => p,
         Ok(Err(policy_err)) => {
+            if policy_err.contains("Idempotency-Key") {
+                return Err(ApiError::conflict(policy_err));
+            }
             return Err(ApiError::bad_request(format!(
                 "payout policy violation: {policy_err}"
             )));
         }
         Err(err) => {
             if let Some(ref key) = draft.idempotency_key
-                && let Ok(Some(existing)) = state.storage.find_payout_by_idempotency(key).await
+                && let Ok(Some(existing)) = state
+                    .storage
+                    .find_payout_by_idempotency(state.cfg.server.network, key)
+                    .await
             {
+                let same_dest = if existing.chain.is_evm() {
+                    existing
+                        .to_address
+                        .eq_ignore_ascii_case(&draft.to_address)
+                } else {
+                    existing.to_address == draft.to_address
+                };
+                if existing.chain != draft.chain
+                    || !existing.asset.eq_ignore_ascii_case(&draft.asset)
+                    || existing.kind != draft.kind
+                    || existing.amount_atomic != draft.amount_atomic
+                    || existing.invoice_id != draft.invoice_id
+                    || !same_dest
+                {
+                    return Err(ApiError::conflict(
+                        "Idempotency-Key was already used with different payout parameters",
+                    ));
+                }
                 return Ok((existing, false));
             }
-            return Err(ApiError::internal(err.to_string()));
+            warn!(payout_id = %draft.id, error = %err, "create_payout_checked db error");
+            return Err(ApiError::internal("failed to persist payout"));
         }
     };
 
@@ -345,6 +393,19 @@ async fn create_payout_handler(
     }
 
     let kind = req.kind.unwrap_or(PayoutKind::Withdrawal);
+    // Restrict `refund` and `sweep` kinds to admin credentials so a merchant API key cannot
+    // lock out admin invoice refunds or initiate treasury sweeps.
+    let is_admin = crate::security::constant_time_matches_any(&key, &state.cfg.server.all_admin_keys());
+    if kind != PayoutKind::Withdrawal && !is_admin {
+        return Err(ApiError::unauthorized(
+            "refund and sweep payouts require admin credentials (use POST /v1/admin/invoices/{id}/refund for refunds)",
+        ));
+    }
+    let invoice_id = if kind == PayoutKind::Withdrawal {
+        None
+    } else {
+        req.invoice_id
+    };
     let (payout, created) = create_payout_core(
         &state,
         req.chain,
@@ -352,12 +413,12 @@ async fn create_payout_handler(
         &req.to_address,
         &req.amount,
         kind,
-        req.invoice_id,
+        invoice_id,
         req.external_id,
         req.webhook_url,
         req.metadata,
         extract_key(&headers, "idempotency-key"),
-        "merchant_api",
+        if is_admin { "admin_api" } else { "merchant_api" },
     )
     .await?;
 
@@ -375,14 +436,22 @@ async fn list_payouts_handler(
     headers: HeaderMap,
     Query(q): Query<ListPayoutsQuery>,
 ) -> Result<Json<Vec<PayoutView>>, ApiError> {
-    check_merchant_auth(peer, &headers, &state)?;
+    let key = check_merchant_auth(peer, &headers, &state)?;
+    let is_admin =
+        crate::security::constant_time_matches_any(&key, &state.cfg.server.all_admin_keys());
     let list = state
         .storage
         .list_payouts(state.cfg.server.network, q.status, q.limit.unwrap_or(50))
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(|e| {
+            warn!(error = %e, "list_payouts db error");
+            ApiError::internal("internal server error")
+        })?;
     Ok(Json(
-        list.iter().map(|p| to_payout_view(p, false)).collect(),
+        list.iter()
+            .filter(|p| is_admin || p.kind == PayoutKind::Withdrawal)
+            .map(|p| to_payout_view(p, false))
+            .collect(),
     ))
 }
 
@@ -392,13 +461,19 @@ async fn get_payout_handler(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<PayoutView>, ApiError> {
-    check_merchant_auth(peer, &headers, &state)?;
+    let key = check_merchant_auth(peer, &headers, &state)?;
+    let is_admin =
+        crate::security::constant_time_matches_any(&key, &state.cfg.server.all_admin_keys());
     let payout = state
         .storage
         .get_payout(&id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| {
+            warn!(payout_id = %id, error = %e, "get_payout db error");
+            ApiError::internal("internal server error")
+        })?
         .filter(|p| p.network == state.cfg.server.network)
+        .filter(|p| is_admin || p.kind == PayoutKind::Withdrawal)
         .ok_or_else(|| ApiError::not_found(format!("payout {id} not found")))?;
     Ok(Json(to_payout_view(&payout, false)))
 }
@@ -409,14 +484,24 @@ async fn cancel_payout_handler(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<PayoutView>, ApiError> {
-    check_merchant_auth(peer, &headers, &state)?;
+    let key = check_merchant_auth(peer, &headers, &state)?;
+    let is_admin =
+        crate::security::constant_time_matches_any(&key, &state.cfg.server.all_admin_keys());
     let existing = state
         .storage
         .get_payout(&id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| {
+            warn!(payout_id = %id, error = %e, "cancel_payout get db error");
+            ApiError::internal("internal server error")
+        })?
         .filter(|p| p.network == state.cfg.server.network)
         .ok_or_else(|| ApiError::not_found(format!("payout {id} not found")))?;
+    if existing.kind != PayoutKind::Withdrawal && !is_admin {
+        return Err(ApiError::unauthorized(
+            "cancelling refund or sweep payouts requires admin credentials",
+        ));
+    }
     if !matches!(
         existing.status,
         PayoutStatus::PendingApproval | PayoutStatus::Approved
@@ -482,18 +567,29 @@ async fn admin_approve_payout(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "admin".to_string());
     let now = Utc::now().timestamp();
-    let payout = state
+    let payout = match state
         .storage
-        .approve_payout(state.cfg.server.network, &id, &approved_by, now)
+        .approve_payout(
+            state.cfg.server.network,
+            &id,
+            &approved_by,
+            &state.cfg.payouts.policy,
+            now,
+        )
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("payout {id} not found")))?;
-    if payout.status != PayoutStatus::Approved {
-        return Err(ApiError::conflict(format!(
-            "payout {} cannot be approved from status {}",
-            payout.id, payout.status
-        )));
-    }
+    {
+        Ok(Some(p)) => p,
+        Ok(None) => return Err(ApiError::not_found(format!("payout {id} not found"))),
+        Err(reason) => {
+            if reason.contains("cannot be approved") || reason.contains("concurrently") {
+                return Err(ApiError::conflict(reason));
+            }
+            return Err(ApiError::bad_request(format!(
+                "payout policy violation on approval: {reason}"
+            )));
+        }
+    };
     let _ = state
         .storage
         .record_audit_log(
@@ -525,13 +621,11 @@ async fn admin_reject_payout(
         .reject_payout(state.cfg.server.network, &id, reason, now)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("payout {id} not found")))?;
-    if payout.status != PayoutStatus::Rejected {
-        return Err(ApiError::conflict(format!(
-            "payout {} cannot be rejected from status {}",
-            payout.id, payout.status
-        )));
-    }
+        .ok_or_else(|| {
+            ApiError::conflict(format!(
+                "payout {id} not found or cannot be rejected in its current status"
+            ))
+        })?;
     let _ = state
         .storage
         .record_audit_log(
@@ -559,13 +653,11 @@ async fn admin_requeue_payout(
         .requeue_expired_leased_payout(state.cfg.server.network, &id, now)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found(format!("payout {id} not found")))?;
-    if payout.status != PayoutStatus::Approved {
-        return Err(ApiError::conflict(format!(
-            "payout {} cannot be requeued (must be expired `leased` with no tx_hash; current status={})",
-            payout.id, payout.status
-        )));
-    }
+        .ok_or_else(|| {
+            ApiError::conflict(format!(
+                "payout {id} not found or cannot be requeued (must be expired `leased` with no tx_hash)"
+            ))
+        })?;
     let _ = state
         .storage
         .record_audit_log(
@@ -732,6 +824,48 @@ async fn signer_report_broadcasted(
             Some(serde_json::json!({
                 "payout_id": updated.id,
                 "tx_hash": tx_hash,
+                "worker": updated.lease_owner,
+            })),
+            now,
+        )
+        .await;
+    state.webhook_wakeup.notify_one();
+    Ok(Json(to_payout_view(&updated, true)))
+}
+
+async fn signer_report_broadcast_uncertain(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<SignerUncertainRequest>,
+) -> Result<Json<PayoutView>, ApiError> {
+    check_signer_auth(peer, &headers, &state)?;
+    let now = Utc::now().timestamp();
+    let updated = state
+        .storage
+        .mark_payout_broadcast_uncertain(
+            state.cfg.server.network,
+            &id,
+            req.lease_token.trim(),
+            req.tx_hash.as_deref(),
+            req.error_message.trim(),
+            now,
+        )
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| {
+            ApiError::conflict("payout not found, lease_token mismatch, or invalid state")
+        })?;
+    let _ = state
+        .storage
+        .record_audit_log(
+            updated.invoice_id.as_deref(),
+            "payout_broadcast_uncertain",
+            Some(serde_json::json!({
+                "payout_id": updated.id,
+                "tx_hash": updated.tx_hash,
+                "error": req.error_message,
                 "worker": updated.lease_owner,
             })),
             now,

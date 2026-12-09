@@ -242,7 +242,19 @@ async fn run_server(config_path: PathBuf) -> Result<(), Box<dyn std::error::Erro
 
     let chains = ChainRegistry::build(&cfg, http.clone())?;
     let pricing = PricingService::new(http.clone(), cfg.pricing.clone());
-    let alerts = AlertService::new(http.clone(), cfg.alerts.clone(), cfg.server.network);
+    // Operator alert webhook is operator-configured (not caller-supplied), so enforce private-IP
+    // SSRF blocking & DNS pinning without inheriting merchant `server.webhook_allowed_hosts`.
+    let alert_ssrf_policy = rivo::security::WebhookSsrfPolicy {
+        allow_private_webhooks: cfg.server.webhook_ssrf_policy().allow_private_webhooks,
+        allowed_hosts: Vec::new(),
+    };
+    let alerts = AlertService::new_with_policy(
+        http.clone(),
+        cfg.alerts.clone(),
+        cfg.server.network,
+        alert_ssrf_policy,
+        cfg.server.http_user_agent().to_string(),
+    );
     let rate_limiter = RateLimiter::new(cfg.server.create_invoice_rpm);
     let auth_fail_limiter = RateLimiter::new(20);
     let sse_tracker = SseTracker::new(
@@ -270,6 +282,7 @@ async fn run_server(config_path: PathBuf) -> Result<(), Box<dyn std::error::Erro
         webhook_http,
         cfg.server.all_webhook_secrets(),
         cfg.server.webhook_header_prefix().to_string(),
+        cfg.server.http_user_agent().to_string(),
         cfg.epay.key.clone(),
         cfg.server.webhook_ssrf_policy(),
         alerts.clone(),
@@ -385,7 +398,7 @@ async fn run_export_sweep(
     };
 
     if let Some(path) = out {
-        std::fs::write(&path, content)?;
+        write_private_file(&path, content.as_bytes())?;
         eprintln!(
             "Exported {} funded invoice rows to {}",
             rows.len(),
@@ -421,7 +434,7 @@ fn run_keygen_sol_pool(
     };
     let json = serde_json::to_string_pretty(&payload)?;
     if let Some(path) = out {
-        std::fs::write(&path, &json)?;
+        write_private_file(&path, json.as_bytes())?;
         eprintln!(
             "Wrote {} Solana watch-only addresses to {}",
             payload.entries.len(),
@@ -429,6 +442,31 @@ fn run_keygen_sol_pool(
         );
     } else {
         println!("{json}");
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
 }

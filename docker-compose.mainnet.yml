@@ -24,6 +24,12 @@ services:
       RIVO_TRON_API_KEY: "${RIVO_TRON_API_KEY:-}"
       RIVO_EPAY_KEY: "${RIVO_EPAY_KEY:-}"
       RIVO_SIGNER_KEY: "${RIVO_SIGNER_KEY:-}"
+      RIVO_XMR_PRIVATE_VIEW_KEY: "${RIVO_XMR_PRIVATE_VIEW_KEY:-}"
+      RIVO_TELEGRAM_BOT_TOKEN: "${RIVO_TELEGRAM_BOT_TOKEN:-}"
     volumes:
-      # Inherits `rivo-data:/app/data` from docker-compose.yml (DB file isolated via RIVO_DB_PATH)
+      # Dedicated mainnet volume completely isolated from testnet `rivo-data`
+      - rivo-mainnet-data:/app/data
       - ./config.mainnet.toml:/app/config.mainnet.toml:ro
+
+volumes:
+  rivo-mainnet-data:

@@ -1,12 +1,12 @@
 use crate::api::{
     AppState, CreateCheckoutSessionInput, CreateInvoiceInput, create_checkout_session_core,
-    create_invoice_core,
+    create_invoice_core, resolve_client_ip,
 };
 use crate::config::EpayConfig;
 use crate::domain::{Invoice, InvoiceStatus};
 use crate::security::constant_time_eq;
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::{Form, Json, Router};
@@ -14,9 +14,26 @@ use md5::{Digest, Md5};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 pub const EPAY_EVENT_TYPE: &str = "epay.notify";
+const MAX_EPAY_PARAMS: usize = 32;
+const ALLOWED_EPAY_KEYS: &[&str] = &[
+    "pid",
+    "type",
+    "out_trade_no",
+    "notify_url",
+    "return_url",
+    "name",
+    "money",
+    "param",
+    "sitename",
+    "clientip",
+    "device",
+    "sign",
+    "sign_type",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpayMeta {
@@ -45,6 +62,7 @@ pub fn epay_routes() -> Router<AppState> {
         .route("/submit.php", get(submit_get).post(submit_post))
         .route("/mapi.php", get(mapi_get).post(mapi_post))
         .route("/api.php", get(api_query))
+        .layer(DefaultBodyLimit::max(16 * 1024))
 }
 
 /// Standard EPay MD5 signature: filter empty values, `sign`, and `sign_type`, sort keys in ASCII order, join as `k=v&...`, then append the merchant secret key
@@ -77,14 +95,51 @@ pub fn verify_epay_sign(params: &BTreeMap<String, String>, key: &str) -> bool {
 }
 
 fn constant_time_eq_ascii_ignore_case(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let a_lc: Vec<u8> = a.iter().map(u8::to_ascii_lowercase).collect();
+    let b_lc: Vec<u8> = b.iter().map(u8::to_ascii_lowercase).collect();
+    constant_time_eq(&a_lc, &b_lc)
+}
+
+/// Validates incoming EPay parameters against MD5 delimiter smuggling (`&` / `=` merging/splitting
+/// adjacent sorted keys without knowing `epay.key`) and excessive parameter flooding.
+fn validate_epay_params(raw: &HashMap<String, String>) -> Result<BTreeMap<String, String>, (StatusCode, String)> {
+    if raw.len() > MAX_EPAY_PARAMS {
+        return Err((StatusCode::BAD_REQUEST, "too many epay parameters".into()));
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
+    let mut params = BTreeMap::new();
+    for (k, v) in raw {
+        if !ALLOWED_EPAY_KEYS.contains(&k.as_str()) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("unsupported epay parameter '{k}'"),
+            ));
+        }
+        // Only URL/opaque passthrough fields may legally contain query characters, and even those
+        // must not smuggle adjacent EPay signing keys (e.g. `&money=`, `&notify_url=`, `&type=`).
+        let is_url_or_param = matches!(k.as_str(), "notify_url" | "return_url" | "param");
+        if !is_url_or_param && (v.contains('&') || v.contains('=')) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("epay parameter '{k}' contains forbidden delimiter characters"),
+            ));
+        }
+        if is_url_or_param {
+            let lower = v.to_ascii_lowercase();
+            // Dynamically guard against smuggling ANY known EPay signing key (including `&sitename=`,
+            // `&money=`, `&notify_url=`, `&return_url=`, etc.) inside query-bearing values.
+            for key in ALLOWED_EPAY_KEYS {
+                let pattern = format!("&{key}=");
+                if lower.contains(&pattern) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("epay parameter '{k}' contains forbidden parameter smuggling sequence"),
+                    ));
+                }
+            }
+        }
+        params.insert(k.clone(), v.clone());
     }
-    diff == 0
+    Ok(params)
 }
 
 pub fn extract_epay_meta(invoice: &Invoice) -> Option<EpayMeta> {
@@ -142,14 +197,10 @@ pub fn build_signed_epay_url(
     Ok(url.into())
 }
 
-/// If the invoice originated from EPay and is settled, construct a server-side MD5-signed synchronous return_url (never exposes epay.key to the browser)
+/// If the invoice originated from EPay and is settled on time (`Paid`), construct a server-side MD5-signed synchronous return_url.
+/// Never signs `LatePaid` (expired/cancelled invoices) as `TRADE_SUCCESS` to prevent 24h free price-option abuse.
 pub fn maybe_sign_epay_return_url(invoice: &Invoice, cfg: &EpayConfig) -> Option<String> {
-    if !cfg.enabled
-        || !matches!(
-            invoice.status,
-            InvoiceStatus::Paid | InvoiceStatus::LatePaid
-        )
-    {
+    if !cfg.enabled || invoice.status != InvoiceStatus::Paid {
         return invoice.return_url.clone();
     }
     let raw_return = invoice.return_url.as_deref()?;
@@ -176,7 +227,7 @@ pub async fn deliver_epay_notify(
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
     let status = resp.status();
 
     // Stream at most 4 KiB to prevent OOM from malicious/misconfigured huge responses
@@ -196,28 +247,37 @@ pub async fn deliver_epay_notify(
     if status.is_success() && body.trim().eq_ignore_ascii_case("success") {
         Ok(())
     } else {
+        // Do not persist or alert raw upstream response body to prevent SSRF data exfiltration
         Err(format!(
-            "epay notify rejected (HTTP {status}): {}",
-            body.trim().chars().take(120).collect::<String>()
+            "epay notify rejected (HTTP {status}; expected 'success' body)"
         ))
     }
 }
 
 async fn submit_get(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(raw): Query<HashMap<String, String>>,
 ) -> Response {
-    handle_submit(state, raw).await
+    handle_submit(state, peer, headers, raw).await
 }
 
 async fn submit_post(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Form(raw): Form<HashMap<String, String>>,
 ) -> Response {
-    handle_submit(state, raw).await
+    handle_submit(state, peer, headers, raw).await
 }
 
-async fn handle_submit(state: AppState, raw: HashMap<String, String>) -> Response {
+async fn handle_submit(
+    state: AppState,
+    peer: SocketAddr,
+    headers: HeaderMap,
+    raw: HashMap<String, String>,
+) -> Response {
     if state.cfg.epay.use_checkout_session {
         let pay_type = raw
             .get("type")
@@ -226,7 +286,7 @@ async fn handle_submit(state: AppState, raw: HashMap<String, String>) -> Respons
         let should_session =
             pay_type == "crypto" || !state.cfg.epay.channels.contains_key(&pay_type);
         if should_session {
-            return match create_epay_checkout_session(&state, raw).await {
+            return match create_epay_checkout_session(&state, peer, &headers, raw).await {
                 Ok(session_id) => Redirect::to(&format!("/checkout/{session_id}")).into_response(),
                 Err((status, msg)) => {
                     (status, Json(serde_json::json!({ "code": -1, "msg": msg }))).into_response()
@@ -235,7 +295,7 @@ async fn handle_submit(state: AppState, raw: HashMap<String, String>) -> Respons
         }
     }
 
-    match create_epay_invoice(&state, raw).await {
+    match create_epay_invoice(&state, peer, &headers, raw).await {
         Ok(inv) => Redirect::to(&format!("/pay/{}", inv.id)).into_response(),
         Err((status, msg)) => {
             (status, Json(serde_json::json!({ "code": -1, "msg": msg }))).into_response()
@@ -243,25 +303,49 @@ async fn handle_submit(state: AppState, raw: HashMap<String, String>) -> Respons
     }
 }
 
-async fn create_epay_checkout_session(
+fn check_epay_signed_auth(
     state: &AppState,
-    raw: HashMap<String, String>,
-) -> Result<String, (StatusCode, String)> {
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    raw: &HashMap<String, String>,
+) -> Result<(BTreeMap<String, String>, String), (StatusCode, String)> {
     let epay = &state.cfg.epay;
     if !epay.enabled {
         return Err((StatusCode::NOT_FOUND, "epay adapter is disabled".into()));
     }
-    let params: BTreeMap<String, String> = raw.into_iter().collect();
+    let client_ip = resolve_client_ip(peer, headers, &state.cfg.server.trusted_proxies);
+    let fail_bucket = format!("auth_fail:{client_ip}");
+    if state.auth_fail_limiter.is_limited(&fail_bucket).is_some() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed authentication attempts from this IP; retry later".into(),
+        ));
+    }
+    let params = validate_epay_params(raw)?;
     let pid = params.get("pid").map(String::as_str).unwrap_or_default();
     if !constant_time_eq(pid.as_bytes(), epay.pid.as_bytes()) {
+        let _ = state.auth_fail_limiter.check(&fail_bucket);
         return Err((StatusCode::UNAUTHORIZED, "invalid epay pid".into()));
     }
     if !verify_epay_sign(&params, &epay.key) {
+        let _ = state.auth_fail_limiter.check(&fail_bucket);
         return Err((
             StatusCode::UNAUTHORIZED,
             "invalid epay MD5 signature".into(),
         ));
     }
+    let pid_owned = pid.to_string();
+    Ok((params, pid_owned))
+}
+
+async fn create_epay_checkout_session(
+    state: &AppState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    raw: HashMap<String, String>,
+) -> Result<String, (StatusCode, String)> {
+    let (params, pid) = check_epay_signed_auth(state, peer, headers, &raw)?;
+    let epay = &state.cfg.epay;
     if state.rate_limiter.check(&format!("epay:{pid}")).is_err() {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
@@ -302,6 +386,18 @@ async fn create_epay_checkout_session(
         param,
     };
 
+    // Prevent cross-namespace `out_trade_no` shadowing if a direct `/mapi.php` invoice already exists
+    if let Ok(Some(_)) = state
+        .storage
+        .find_invoice_by_idempotency(state.cfg.server.network, &format!("epay:{out_trade_no}"))
+        .await
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("out_trade_no '{out_trade_no}' was already used as a direct invoice"),
+        ));
+    }
+
     let input = CreateCheckoutSessionInput {
         fiat_currency: epay.fiat_currency.clone(),
         fiat_amount: money,
@@ -323,20 +419,29 @@ async fn create_epay_checkout_session(
 
 async fn mapi_get(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(raw): Query<HashMap<String, String>>,
 ) -> Response {
-    handle_mapi(state, raw).await
+    handle_mapi(state, peer, headers, raw).await
 }
 
 async fn mapi_post(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Form(raw): Form<HashMap<String, String>>,
 ) -> Response {
-    handle_mapi(state, raw).await
+    handle_mapi(state, peer, headers, raw).await
 }
 
-async fn handle_mapi(state: AppState, raw: HashMap<String, String>) -> Response {
-    match create_epay_invoice(&state, raw).await {
+async fn handle_mapi(
+    state: AppState,
+    peer: SocketAddr,
+    headers: HeaderMap,
+    raw: HashMap<String, String>,
+) -> Response {
+    match create_epay_invoice(&state, peer, &headers, raw).await {
         Ok(inv) => {
             let base = state.cfg.epay.public_base_url.trim_end_matches('/');
             let payurl = if base.is_empty() {
@@ -361,24 +466,12 @@ async fn handle_mapi(state: AppState, raw: HashMap<String, String>) -> Response 
 
 async fn create_epay_invoice(
     state: &AppState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
     raw: HashMap<String, String>,
 ) -> Result<Invoice, (StatusCode, String)> {
+    let (params, pid) = check_epay_signed_auth(state, peer, headers, &raw)?;
     let epay = &state.cfg.epay;
-    if !epay.enabled {
-        return Err((StatusCode::NOT_FOUND, "epay adapter is disabled".into()));
-    }
-
-    let params: BTreeMap<String, String> = raw.into_iter().collect();
-    let pid = params.get("pid").map(String::as_str).unwrap_or_default();
-    if !constant_time_eq(pid.as_bytes(), epay.pid.as_bytes()) {
-        return Err((StatusCode::UNAUTHORIZED, "invalid epay pid".into()));
-    }
-    if !verify_epay_sign(&params, &epay.key) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "invalid epay MD5 signature".into(),
-        ));
-    }
     if state.rate_limiter.check(&format!("epay:{pid}")).is_err() {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
@@ -431,6 +524,21 @@ async fn create_epay_invoice(
         param,
     };
 
+    // Prevent cross-namespace `out_trade_no` shadowing if a `/submit.php` checkout session already exists
+    if let Ok(Some(_)) = state
+        .storage
+        .find_checkout_session_by_idempotency(
+            state.cfg.server.network,
+            &format!("epay-sess:{out_trade_no}"),
+        )
+        .await
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("out_trade_no '{out_trade_no}' was already used as a checkout session"),
+        ));
+    }
+
     let input = CreateInvoiceInput {
         chain: target.chain,
         asset: target.asset.clone(),
@@ -455,6 +563,8 @@ async fn create_epay_invoice(
 
 async fn api_query(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let epay = &state.cfg.epay;
@@ -462,6 +572,16 @@ async fn api_query(
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "code": -1, "msg": "epay adapter is disabled" })),
+        )
+            .into_response();
+    }
+
+    let client_ip = resolve_client_ip(peer, &headers, &state.cfg.server.trusted_proxies);
+    let fail_bucket = format!("auth_fail:{client_ip}");
+    if state.auth_fail_limiter.is_limited(&fail_bucket).is_some() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "code": -1, "msg": "too many failed authentication attempts" })),
         )
             .into_response();
     }
@@ -479,15 +599,31 @@ async fn api_query(
     if !constant_time_eq(pid.as_bytes(), epay.pid.as_bytes())
         || !constant_time_eq(key.as_bytes(), epay.key.as_bytes())
     {
+        let _ = state.auth_fail_limiter.check(&fail_bucket);
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "code": -1, "msg": "invalid pid or key" })),
         )
             .into_response();
     }
+    if state
+        .rate_limiter
+        .check(&format!("epay_query:{client_ip}"))
+        .is_err()
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "code": -1, "msg": "rate limit exceeded" })),
+        )
+            .into_response();
+    }
 
     let inv_res = if let Some(trade_no) = q.get("trade_no").filter(|s| !s.is_empty()) {
-        state.storage.get_invoice(trade_no).await
+        state
+            .storage
+            .get_invoice(trade_no)
+            .await
+            .map(|opt| opt.filter(|i| i.network == state.cfg.server.network))
     } else if let Some(out_trade_no) = q.get("out_trade_no").filter(|s| !s.is_empty()) {
         state
             .storage
@@ -502,31 +638,31 @@ async fn api_query(
     };
 
     let inv = match inv_res {
-        Ok(Some(i)) => i,
-        Ok(None) => {
+        Ok(Some(i)) if extract_epay_meta(&i).is_some() => i,
+        Ok(Some(_)) | Ok(None) => {
             // When use_checkout_session = true, buyer may not have selected a chain yet; return unpaid status: 0 instead of 404
             if let Some(out_trade_no) = q.get("out_trade_no").filter(|s| !s.is_empty())
                 && let Ok(Some(sess)) = state
                     .storage
                     .find_checkout_session_by_external_id(state.cfg.server.network, out_trade_no)
                     .await
-            {
-                let meta: Option<EpayMeta> = sess
+                && let Some(meta) = sess
                     .metadata
                     .as_ref()
                     .and_then(|m| m.get("_epay"))
-                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    .and_then(|v| serde_json::from_value::<EpayMeta>(v.clone()).ok())
+            {
                 return Json(serde_json::json!({
                     "code": 1,
                     "msg": "succ",
                     "trade_no": sess.id,
                     "out_trade_no": out_trade_no,
-                    "type": meta.as_ref().map(|m| m.pay_type.as_str()).unwrap_or("crypto"),
+                    "type": meta.pay_type,
                     "pid": epay.pid,
-                    "name": meta.as_ref().map(|m| m.name.as_str()).unwrap_or("Checkout"),
-                    "money": meta.as_ref().map(|m| m.money.as_str()).unwrap_or(&sess.fiat_amount),
+                    "name": meta.name,
+                    "money": meta.money,
                     "status": 0,
-                    "param": meta.and_then(|m| m.param).unwrap_or_default(),
+                    "param": meta.param.unwrap_or_default(),
                 }))
                 .into_response();
             }
@@ -537,19 +673,18 @@ async fn api_query(
                 .into_response();
         }
         Err(e) => {
+            tracing::warn!(error = %e, "epay api_query database lookup failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "code": -1, "msg": e.to_string() })),
+                Json(serde_json::json!({ "code": -1, "msg": "internal server error" })),
             )
                 .into_response();
         }
     };
 
     let meta = extract_epay_meta(&inv);
-    let paid_flag = i32::from(matches!(
-        inv.status,
-        InvoiceStatus::Paid | InvoiceStatus::LatePaid
-    ));
+    // Only report timely `Paid` as status=1; `LatePaid` (expired/cancelled) requires manual review
+    let paid_flag = i32::from(inv.status == InvoiceStatus::Paid);
 
     Json(serde_json::json!({
         "code": 1,
@@ -609,5 +744,86 @@ mod tests {
         );
         assert_eq!(decoded.get("name").map(String::as_str), Some("VIP Pass #1"));
         assert!(verify_epay_sign(&decoded, "my_secret"));
+    }
+
+    #[test]
+    fn epay_rejects_delimiter_smuggling_unknown_params_and_late_paid_return_url() {
+        // Smuggling `&money=0.01` inside `name` must be rejected before MD5 signing
+        let mut smuggled = HashMap::new();
+        smuggled.insert("pid".into(), "1001".into());
+        smuggled.insert("name".into(), "VIP&money=0.01".into());
+        assert!(validate_epay_params(&smuggled).is_err());
+
+        // Unknown parameter rejected
+        let mut unknown = HashMap::new();
+        unknown.insert("pid".into(), "1001".into());
+        unknown.insert("evil_key".into(), "1".into());
+        assert!(validate_epay_params(&unknown).is_err());
+
+        // Valid params accepted
+        let mut clean = HashMap::new();
+        clean.insert("pid".into(), "1001".into());
+        clean.insert("out_trade_no".into(), "ORD-1".into());
+        clean.insert("money".into(), "19.99".into());
+        assert!(validate_epay_params(&clean).is_ok());
+
+        // LatePaid invoice must NOT produce a TRADE_SUCCESS signed return_url
+        let inv = Invoice {
+            id: "inv_late".into(),
+            idempotency_key: None,
+            external_id: Some("ORD-LATE".into()),
+            network: crate::domain::Network::Testnet,
+            chain: crate::domain::Chain::Tron,
+            asset: "USDT".into(),
+            contract: None,
+            decimals: 6,
+            fiat_currency: Some("USD".into()),
+            fiat_amount: Some("10.00".into()),
+            locked_rate: Some("1".into()),
+            expected_atomic: crate::domain::AtomicAmount(10_000_000),
+            received_atomic: crate::domain::AtomicAmount(10_000_000),
+            confirmed_atomic: crate::domain::AtomicAmount(10_000_000),
+            deposit_address: "TAddr".into(),
+            watch_address: "TAddr".into(),
+            payment_ref: None,
+            payment_uri: String::new(),
+            sol_mode: None,
+            address_mode: crate::domain::AddressMode::Derived,
+            derivation_index: Some(0),
+            required_confirmations: 19,
+            current_confirmations: 19,
+            status: InvoiceStatus::LatePaid,
+            webhook_url: None,
+            return_url: Some("https://shop.test/return".into()),
+            metadata: Some(serde_json::json!({
+                "_epay": {
+                    "pid": "1001",
+                    "out_trade_no": "ORD-LATE",
+                    "pay_type": "tron_usdt",
+                    "name": "VIP",
+                    "money": "10.00",
+                    "notify_url": "https://shop.test/notify",
+                    "return_url": "https://shop.test/return"
+                }
+            })),
+            resolved_at: None,
+            resolved_note: None,
+            refund_tx_hash: None,
+            cancelled_at: None,
+            expires_at: 1000,
+            watch_until: 2000,
+            created_at: 100,
+            updated_at: 1500,
+        };
+        let epay_cfg = crate::config::EpayConfig {
+            enabled: true,
+            pid: "1001".into(),
+            key: "epay_secret".into(),
+            ..Default::default()
+        };
+        let ret = maybe_sign_epay_return_url(&inv, &epay_cfg).unwrap();
+        assert_eq!(ret, "https://shop.test/return");
+        assert!(!ret.contains("TRADE_SUCCESS"));
+        assert!(!ret.contains("sign="));
     }
 }
