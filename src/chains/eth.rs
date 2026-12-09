@@ -1,0 +1,556 @@
+use crate::chains::{ChainAdapter, ChainHealth, TargetAllocationRequest};
+use crate::config::{EvmChainConfig, default_amount_suffix_step};
+use crate::crypto::{build_evm_uri, derive_eth_address, eth_address_to_topic32};
+use crate::domain::{
+    AddressMode, AtomicAmount, Chain, ChainError, DepositTarget, Invoice, Network, ObservedTransfer,
+};
+use crate::storage::Storage;
+use async_trait::async_trait;
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use tracing::warn;
+
+const ERC20_TRANSFER_TOPIC: &str =
+    "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const MAX_ETH_LOG_CHUNK: u64 = 1_000;
+const MAX_ETH_TOPIC_BATCH: usize = 100;
+
+pub struct EvmAdapter {
+    chain: Chain,
+    network: Network,
+    cfg: EvmChainConfig,
+    http: Client,
+}
+
+impl EvmAdapter {
+    pub fn new(chain: Chain, network: Network, cfg: EvmChainConfig, http: Client) -> Self {
+        Self {
+            chain,
+            network,
+            cfg,
+            http,
+        }
+    }
+
+    fn default_block_timing(&self) -> (u64, u64) {
+        let (def_secs, def_max) = match self.chain {
+            Chain::Eth => (12, 7_500),
+            Chain::Bsc => (3, 12_000),
+            Chain::Base => (2, 16_000),
+            Chain::Polygon => (2, 16_000),
+            Chain::Arbitrum => (1, 20_000),
+            _ => (12, 7_500),
+        };
+        (
+            self.cfg.block_time_secs.unwrap_or(def_secs).max(1),
+            self.cfg.max_lookback_blocks.unwrap_or(def_max).max(64),
+        )
+    }
+
+    async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, ChainError> {
+        let mut last_err = String::new();
+        for (i, url) in self.cfg.rpc_urls.iter().enumerate() {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            });
+            match self.http.post(url).json(&body).send().await {
+                Ok(resp) => match resp.error_for_status() {
+                    Ok(ok) => match ok.json::<RpcResponse>().await {
+                        Ok(parsed) => {
+                            if let Some(err) = parsed.error {
+                                last_err = format!("rpc error {}: {}", err.code, err.message);
+                            } else if let Some(result) = parsed.result {
+                                return Ok(result);
+                            } else {
+                                last_err = "empty rpc result".into();
+                            }
+                        }
+                        Err(e) => last_err = e.to_string(),
+                    },
+                    Err(e) => last_err = e.to_string(),
+                },
+                Err(e) => last_err = e.to_string(),
+            }
+            if i + 1 < self.cfg.rpc_urls.len() {
+                warn!(chain = %self.chain, method, url, error = %last_err, "evm rpc failed, failing over to next endpoint");
+            }
+        }
+        Err(ChainError::Transient(format!(
+            "{} rpc {method} failed across all endpoints: {last_err}",
+            self.chain
+        )))
+    }
+
+    async fn block_number(&self) -> Result<u64, ChainError> {
+        let v = self.rpc_call("eth_blockNumber", json!([])).await?;
+        parse_hex_u64(v.as_str().unwrap_or_default())
+    }
+
+    async fn balance_at(&self, addr: &str, block_tag: &str) -> Result<u128, ChainError> {
+        let v = self
+            .rpc_call("eth_getBalance", json!([addr, block_tag]))
+            .await?;
+        parse_hex_u128(v.as_str().unwrap_or_default())
+    }
+
+    async fn block_timestamp(&self, block_num: u64) -> Result<i64, ChainError> {
+        let tag = format!("0x{block_num:x}");
+        let v = self
+            .rpc_call("eth_getBlockByNumber", json!([tag, false]))
+            .await?;
+        let ts_hex = v.get("timestamp").and_then(Value::as_str).ok_or_else(|| {
+            ChainError::Transient(format!("missing timestamp for block {block_num}"))
+        })?;
+        let ts = parse_hex_u64(ts_hex)?;
+        Ok(ts as i64)
+    }
+}
+
+#[derive(Deserialize)]
+struct RpcResponse {
+    result: Option<Value>,
+    error: Option<RpcError>,
+}
+
+#[derive(Deserialize)]
+struct RpcError {
+    code: i64,
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EthLog {
+    transaction_hash: String,
+    log_index: String,
+    block_number: String,
+    block_hash: Option<String>,
+    topics: Vec<String>,
+    data: String,
+    #[serde(default)]
+    removed: bool,
+}
+
+#[async_trait]
+impl ChainAdapter for EvmAdapter {
+    async fn allocate_target(
+        &self,
+        req: TargetAllocationRequest<'_>,
+        storage: &Storage,
+    ) -> Result<DepositTarget, ChainError> {
+        let chain_id = self.chain.evm_chain_id(self.network).unwrap_or(1);
+
+        if req.address_mode == AddressMode::TreasuryAmount {
+            if req.asset.contract.is_none() {
+                return Err(ChainError::Permanent(
+                    "treasury_amount mode on EVM chains requires an ERC-20 token asset".into(),
+                ));
+            }
+            let treasury = self
+                .cfg
+                .treasury_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ChainError::Permanent(format!(
+                        "chains.{}.treasury_address is not configured",
+                        self.chain
+                    ))
+                })?
+                .to_string();
+            let step = self
+                .cfg
+                .amount_suffix_step_atomic
+                .map(u128::from)
+                .unwrap_or_else(|| default_amount_suffix_step(req.asset.decimals));
+            let now_ts = chrono::Utc::now().timestamp();
+            let adjusted = storage
+                .reserve_unique_treasury_amount(
+                    self.network,
+                    self.chain,
+                    &req.asset.symbol,
+                    &treasury,
+                    req.expected,
+                    step,
+                    req.invoice_id,
+                    now_ts,
+                    req.watch_until,
+                )
+                .await
+                .map_err(|e| ChainError::Transient(format!("reserve treasury amount: {e}")))?
+                .ok_or_else(|| {
+                    ChainError::Transient(
+                        "treasury_amount concurrent slot pool exhausted; retry shortly or use derived mode".into(),
+                    )
+                })?;
+            let payment_uri =
+                build_evm_uri(&treasury, req.asset.contract.as_deref(), adjusted, chain_id);
+            return Ok(DepositTarget {
+                watch_address: treasury.clone(),
+                deposit_address: treasury,
+                payment_ref: None,
+                payment_uri,
+                sol_mode: None,
+                address_mode: AddressMode::TreasuryAmount,
+                adjusted_expected_atomic: Some(adjusted),
+                derivation_index: None,
+            });
+        }
+
+        let idx = storage
+            .reserve_next_derivation_index(self.chain, self.network, 0)
+            .await
+            .map_err(|e| ChainError::Transient(format!("reserve {} index: {e}", self.chain)))?;
+        let idx_u32 = u32::try_from(idx)
+            .map_err(|_| ChainError::Permanent("evm derivation index overflow".into()))?;
+        let address = derive_eth_address(&self.cfg.xpub, idx_u32)
+            .map_err(|e| ChainError::Permanent(e.to_string()))?;
+        let payment_uri = build_evm_uri(
+            &address,
+            req.asset.contract.as_deref(),
+            req.expected,
+            chain_id,
+        );
+
+        Ok(DepositTarget {
+            watch_address: address.clone(),
+            deposit_address: address,
+            payment_ref: None,
+            payment_uri,
+            sol_mode: None,
+            address_mode: AddressMode::Derived,
+            adjusted_expected_atomic: None,
+            derivation_index: Some(idx),
+        })
+    }
+
+    async fn check_invoices(
+        &self,
+        invoices: &[Invoice],
+    ) -> Result<HashMap<String, Vec<ObservedTransfer>>, ChainError> {
+        let mut results: HashMap<String, Vec<ObservedTransfer>> = HashMap::new();
+        if invoices.is_empty() {
+            return Ok(results);
+        }
+
+        let tip = self.block_number().await?;
+        let now_ts = chrono::Utc::now().timestamp();
+
+        // 1. Group ERC-20 invoices by contract, dynamically look back to the oldest invoice, and paginate eth_getLogs in 1000-block chunks (fresh invoices still take 1 RPC)
+        let mut by_contract: HashMap<String, Vec<&Invoice>> = HashMap::new();
+        let mut native_invoices = Vec::new();
+        for inv in invoices {
+            if let Some(contract) = &inv.contract {
+                by_contract
+                    .entry(contract.to_ascii_lowercase())
+                    .or_default()
+                    .push(inv);
+            } else {
+                native_invoices.push(inv);
+            }
+        }
+
+        for (contract, invs) in by_contract {
+            let mut topic_to_invoices: HashMap<String, Vec<&Invoice>> = HashMap::new();
+            let mut topics_to: Vec<String> = Vec::with_capacity(invs.len());
+            let mut oldest_created = now_ts;
+            for inv in invs {
+                oldest_created = oldest_created.min(inv.created_at);
+                if let Ok(topic) = eth_address_to_topic32(&inv.watch_address) {
+                    let entry = topic_to_invoices.entry(topic.clone()).or_default();
+                    if entry.is_empty() {
+                        topics_to.push(topic);
+                    }
+                    entry.push(inv);
+                }
+            }
+            if topics_to.is_empty() {
+                continue;
+            }
+
+            let (block_secs, max_lookback) = self.default_block_timing();
+            let age_secs = now_ts.saturating_sub(oldest_created).max(0) as u64;
+            let needed_blocks = ((age_secs / block_secs) + 20).clamp(64, max_lookback);
+            let mut chunk_start = tip.saturating_sub(needed_blocks);
+            let mut block_ts_cache: HashMap<u64, i64> = HashMap::new();
+
+            while chunk_start <= tip {
+                let chunk_end = (chunk_start + MAX_ETH_LOG_CHUNK - 1).min(tip);
+                // Chunk topics_to into <= 100 addresses per call so large watch windows never trigger RPC "too many topics" errors
+                for topic_batch in topics_to.chunks(MAX_ETH_TOPIC_BATCH) {
+                    let filter = json!([{
+                        "fromBlock": format!("0x{chunk_start:x}"),
+                        "toBlock": format!("0x{chunk_end:x}"),
+                        "address": contract,
+                        "topics": [ERC20_TRANSFER_TOPIC, Value::Null, topic_batch]
+                    }]);
+
+                    let raw_logs = self.rpc_call("eth_getLogs", filter).await?;
+                    let logs: Vec<EthLog> = serde_json::from_value(raw_logs)
+                        .map_err(|e| ChainError::Transient(format!("parse eth_getLogs: {e}")))?;
+
+                    for log in logs {
+                        if log.removed || log.topics.len() < 3 {
+                            continue;
+                        }
+                        let to_topic = log.topics[2].to_ascii_lowercase();
+                        let Some(candidates) = topic_to_invoices.get(&to_topic) else {
+                            continue;
+                        };
+                        let amount = parse_hex_u128(&log.data).unwrap_or(0);
+                        if amount == 0 {
+                            continue;
+                        }
+                        let block_num = parse_hex_u64(&log.block_number).unwrap_or(tip);
+                        let confs = tip.saturating_sub(block_num) + 1;
+                        let log_idx = parse_hex_u64(&log.log_index).unwrap_or(0) as i64;
+
+                        for inv in candidates {
+                            // TreasuryAmount shares one cold address across concurrent orders -> match strictly on unique exact atomic amount AND block timestamp >= invoice creation
+                            if inv.address_mode == AddressMode::TreasuryAmount {
+                                if amount != inv.expected_atomic.0 {
+                                    continue;
+                                }
+                                let blk_ts = match block_ts_cache.get(&block_num) {
+                                    Some(&ts) => ts,
+                                    None => {
+                                        let ts = self.block_timestamp(block_num).await?;
+                                        block_ts_cache.insert(block_num, ts);
+                                        ts
+                                    }
+                                };
+                                if blk_ts < inv.created_at - 5 {
+                                    continue;
+                                }
+                            }
+                            results
+                                .entry(inv.id.clone())
+                                .or_default()
+                                .push(ObservedTransfer {
+                                    tx_hash: log.transaction_hash.clone(),
+                                    output_index: log_idx,
+                                    amount: AtomicAmount(amount),
+                                    block_height: Some(block_num as i64),
+                                    block_hash: log.block_hash.clone(),
+                                    confirmations: confs,
+                                    is_confirmed: confs >= inv.required_confirmations,
+                                });
+                        }
+                    }
+                }
+
+                if chunk_end == tip {
+                    break;
+                }
+                chunk_start = chunk_end + 1;
+            }
+        }
+
+        // 2. Native ETH invoices: low-overhead balance delta between latest and safe_block (tip - required_confirmations)
+        // Avoids full block scanning and natively supports smart-contract internal transfers
+        for inv in native_invoices {
+            let latest_bal = self.balance_at(&inv.watch_address, "latest").await?;
+            if latest_bal == 0 {
+                continue;
+            }
+            let safe_block = tip.saturating_sub(inv.required_confirmations.saturating_sub(1));
+            let safe_tag = format!("0x{safe_block:x}");
+            let confirmed_bal = match self.balance_at(&inv.watch_address, &safe_tag).await {
+                Ok(bal) => bal,
+                Err(e) => {
+                    warn!(
+                        chain = %self.chain,
+                        invoice_id = %inv.id,
+                        safe_block,
+                        error = %e,
+                        "evm historical balance_at(safe_block) failed; check RPC state retention"
+                    );
+                    return Err(e);
+                }
+            };
+
+            let (amount, confs, is_confirmed) = if confirmed_bal > 0 {
+                (confirmed_bal, inv.required_confirmations, true)
+            } else {
+                (latest_bal, 1, inv.required_confirmations <= 1)
+            };
+
+            results
+                .entry(inv.id.clone())
+                .or_default()
+                .push(ObservedTransfer {
+                    tx_hash: format!(
+                        "{}_balance:{}",
+                        self.chain.as_str(),
+                        inv.watch_address.to_ascii_lowercase()
+                    ),
+                    output_index: 0,
+                    amount: AtomicAmount(amount),
+                    block_height: Some(tip as i64),
+                    block_hash: None,
+                    confirmations: confs,
+                    is_confirmed,
+                });
+        }
+
+        Ok(results)
+    }
+
+    async fn verify_tx_for_invoice(
+        &self,
+        invoice: &Invoice,
+        tx_hash: &str,
+    ) -> Result<Vec<ObservedTransfer>, ChainError> {
+        let receipt = self
+            .rpc_call("eth_getTransactionReceipt", json!([tx_hash]))
+            .await?;
+        if receipt.is_null() {
+            return Err(ChainError::Permanent(
+                "transaction receipt not found (unconfirmed or unknown tx_hash)".into(),
+            ));
+        }
+        if receipt.get("status").and_then(Value::as_str) != Some("0x1") {
+            return Err(ChainError::Permanent(format!(
+                "{} transaction reverted on-chain (status != 0x1)",
+                self.chain.as_str().to_uppercase()
+            )));
+        }
+
+        let tip = self.block_number().await?;
+        let blk_num = receipt
+            .get("blockNumber")
+            .and_then(Value::as_str)
+            .map(parse_hex_u64)
+            .transpose()?
+            .unwrap_or(tip);
+        let blk_hash = receipt
+            .get("blockHash")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let confs = tip.saturating_sub(blk_num) + 1;
+
+        let mut matched = Vec::new();
+        if let Some(contract) = &invoice.contract {
+            let expected_topic = eth_address_to_topic32(&invoice.deposit_address)
+                .map_err(|e| ChainError::Permanent(e.to_string()))?;
+            let contract_lc = contract.to_ascii_lowercase();
+            let logs = receipt
+                .get("logs")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for raw_log in logs {
+                let addr_ok = raw_log
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.to_ascii_lowercase() == contract_lc);
+                if !addr_ok {
+                    continue;
+                }
+                let Ok(log) = serde_json::from_value::<EthLog>(raw_log) else {
+                    continue;
+                };
+                if log.removed || log.topics.len() < 3 {
+                    continue;
+                }
+                if log.topics[0].to_ascii_lowercase() != ERC20_TRANSFER_TOPIC
+                    || log.topics[2].to_ascii_lowercase() != expected_topic
+                {
+                    continue;
+                }
+                let amount = parse_hex_u128(&log.data).unwrap_or(0);
+                if amount == 0 {
+                    continue;
+                }
+                let log_idx = parse_hex_u64(&log.log_index).unwrap_or(0) as i64;
+                matched.push(ObservedTransfer {
+                    tx_hash: tx_hash.to_string(),
+                    output_index: log_idx,
+                    amount: AtomicAmount(amount),
+                    block_height: Some(blk_num as i64),
+                    block_hash: blk_hash.clone(),
+                    confirmations: confs,
+                    is_confirmed: confs >= invoice.required_confirmations,
+                });
+            }
+        } else {
+            let tx = self
+                .rpc_call("eth_getTransactionByHash", json!([tx_hash]))
+                .await?;
+            let to_ok = tx
+                .get("to")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case(&invoice.deposit_address));
+            if to_ok {
+                let amount = tx
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(parse_hex_u128)
+                    .transpose()?
+                    .unwrap_or(0);
+                if amount > 0 {
+                    matched.push(ObservedTransfer {
+                        tx_hash: tx_hash.to_string(),
+                        output_index: 0,
+                        amount: AtomicAmount(amount),
+                        block_height: Some(blk_num as i64),
+                        block_hash: blk_hash,
+                        confirmations: confs,
+                        is_confirmed: confs >= invoice.required_confirmations,
+                    });
+                }
+            }
+        }
+
+        if matched.is_empty() {
+            return Err(ChainError::Permanent(format!(
+                "{} transaction does not credit this invoice's deposit address/asset",
+                self.chain.as_str().to_uppercase()
+            )));
+        }
+        Ok(matched)
+    }
+
+    async fn health_check(&self) -> ChainHealth {
+        let label = self.network.chain_network_label(self.chain).to_string();
+        match self.block_number().await {
+            Ok(tip) => ChainHealth {
+                chain: self.chain,
+                network: label,
+                enabled: true,
+                healthy: true,
+                tip_height: Some(tip),
+                error: None,
+            },
+            Err(e) => ChainHealth {
+                chain: self.chain,
+                network: label,
+                enabled: true,
+                healthy: false,
+                tip_height: None,
+                error: Some(e.to_string()),
+            },
+        }
+    }
+}
+
+fn parse_hex_u64(s: &str) -> Result<u64, ChainError> {
+    let trimmed = s.strip_prefix("0x").unwrap_or(s);
+    u64::from_str_radix(trimmed, 16)
+        .map_err(|e| ChainError::Transient(format!("invalid hex u64 '{s}': {e}")))
+}
+
+fn parse_hex_u128(s: &str) -> Result<u128, ChainError> {
+    let trimmed = s.strip_prefix("0x").unwrap_or(s).trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    u128::from_str_radix(trimmed, 16)
+        .map_err(|e| ChainError::Transient(format!("invalid hex u128 '{s}': {e}")))
+}

@@ -1,0 +1,680 @@
+use crate::config::AppConfig;
+use crate::domain::{AddressMode, AtomicAmount, Chain, Network, validate_chain_address};
+use crate::storage::{Storage, SweepExportRow};
+use crate::tx_signer::evm::{
+    check_evm_tx_confirmation, estimate_eip1559_fees, evm_address_from_key, get_erc20_balance,
+    get_native_balance, sign_and_broadcast_evm,
+};
+use crate::tx_signer::sol::{
+    get_sol_balance, get_spl_balance, sign_and_broadcast_sol, sol_address_from_key,
+};
+use crate::tx_signer::tron::{
+    get_trc20_balance, get_trx_balance, sign_and_broadcast_tron, tron_address_from_key,
+};
+use crate::tx_signer::{
+    SecretKeyBytes, SecretString, SignerError, TransferIntent,
+    derive_secp256k1_privkey_from_mnemonic, derive_secp256k1_privkey_from_xprv,
+    derive_sol_privkey_from_mnemonic, parse_hex_privkey, parse_sol_privkey,
+};
+use rand::Rng;
+use rand::seq::SliceRandom;
+use reqwest::Client;
+use serde::Serialize;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+use tracing::{info, warn};
+
+pub struct SweepCommandOptions {
+    pub config: PathBuf,
+    pub input_json: Option<PathBuf>,
+    pub chain: Chain,
+    pub to_address: String,
+    pub min_amount: Option<String>,
+    pub mnemonic_path: Option<String>,
+    pub execute: bool,
+    pub jitter_secs: u64,
+    pub out_receipt: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SweepItemReport {
+    pub invoice_id: String,
+    pub deposit_address: String,
+    pub derivation_index: i64,
+    pub asset: String,
+    pub contract: Option<String>,
+    pub live_balance: String,
+    pub live_balance_atomic: String,
+    pub gas_topup_tx: Option<String>,
+    pub sweep_tx: Option<String>,
+    pub status: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SweepSummaryReport {
+    pub network: Network,
+    pub chain: Chain,
+    pub to_address: String,
+    pub dry_run: bool,
+    pub inspected: usize,
+    pub sweepable: usize,
+    pub executed: usize,
+    pub failed: usize,
+    pub items: Vec<SweepItemReport>,
+}
+
+pub async fn run_sweep_cli(opts: SweepCommandOptions) -> Result<(), Box<dyn std::error::Error>> {
+    if opts.chain == Chain::Xmr {
+        return Err(
+            "Monero subaddresses automatically pool into a single wallet; no per-address sweeping is needed"
+                .into(),
+        );
+    }
+    if !validate_chain_address(opts.chain, &opts.to_address) {
+        return Err(format!(
+            "invalid destination cold wallet address for {}: {}",
+            opts.chain, opts.to_address
+        )
+        .into());
+    }
+
+    let cfg = AppConfig::load(&opts.config)?;
+    let http = Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent(cfg.server.http_user_agent())
+        .build()?;
+
+    let rows: Vec<SweepExportRow> = if let Some(ref json_path) = opts.input_json {
+        let raw = std::fs::read_to_string(json_path)?;
+        serde_json::from_str(&raw)?
+    } else {
+        let storage = Storage::connect(&cfg.server.db_path).await?;
+        storage
+            .list_sweep_export(
+                cfg.server.network,
+                Some(opts.chain),
+                false,
+                None,
+                None,
+                10_000,
+            )
+            .await?
+    };
+
+    let rpc_urls = rpc_urls_from_app_config(&cfg, opts.chain);
+    if rpc_urls.is_empty() {
+        return Err(format!("no RPC/API URLs configured for chain {}", opts.chain).into());
+    }
+
+    // Load offline signing material ONLY when --execute is explicitly passed (SecretString auto-zeroizes on drop / early `?`)
+    let sweep_xprv = std::env::var("RIVO_SWEEP_XPRV")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(SecretString::new);
+    let sweep_mnemonic = std::env::var("RIVO_SWEEP_MNEMONIC")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(SecretString::new);
+    let gas_funder_key = load_gas_funder_key(opts.chain)?;
+
+    if opts.execute && sweep_xprv.is_none() && sweep_mnemonic.is_none() {
+        return Err(
+            "--execute requires offline key material via RIVO_SWEEP_XPRV (EVM/TRON) or RIVO_SWEEP_MNEMONIC (EVM/TRON/SOL)"
+                .into(),
+        );
+    }
+
+    let mut seen_targets = HashSet::new();
+    let mut items = Vec::new();
+    let mut sweepable = 0usize;
+    let mut executed = 0usize;
+    let mut failed = 0usize;
+
+    let mut candidates: Vec<&SweepExportRow> = rows
+        .iter()
+        .filter(|r| {
+            r.chain == opts.chain
+                && r.network == cfg.server.network
+                && r.address_mode == AddressMode::Derived
+                && r.derivation_index.is_some()
+        })
+        .collect();
+
+    if opts.execute && candidates.len() > 1 {
+        // Shuffle execution order to avoid sequential derivation_index (0, 1, 2, ...) on-chain fingerprints
+        candidates.shuffle(&mut rand::thread_rng());
+        if gas_funder_key.is_some() {
+            warn!(
+                count = candidates.len(),
+                jitter_secs = opts.jitter_secs,
+                "sweeping multiple derived addresses with a single gas_funder creates on-chain Gas-Funder/Fan-In clustering; consider --jitter-secs or smaller batches"
+            );
+        }
+    }
+
+    eprintln!(
+        "=== Rivo Offline Sweeper ({} {} | mode: {}) ===",
+        opts.chain,
+        cfg.server.network,
+        if opts.execute { "EXECUTE" } else { "DRY-RUN" }
+    );
+    eprintln!("Cold destination: {}", opts.to_address);
+    eprintln!("Candidate derived deposit rows: {}", candidates.len());
+
+    for row in candidates {
+        let Some(deriv_idx) = row.derivation_index else {
+            continue;
+        };
+        // Only lowercase EVM hex addresses; TRON and Solana Base58 addresses are case-sensitive!
+        let dedup_key = if row.chain.is_evm() {
+            (
+                row.deposit_address.to_ascii_lowercase(),
+                row.contract
+                    .clone()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+            )
+        } else {
+            (
+                row.deposit_address.clone(),
+                row.contract.clone().unwrap_or_default(),
+            )
+        };
+        if !seen_targets.insert(dedup_key) {
+            continue;
+        }
+
+        let live_bal = query_live_balance(
+            &http,
+            &cfg,
+            &rpc_urls,
+            opts.chain,
+            &row.deposit_address,
+            row.contract.as_deref(),
+        )
+        .await?;
+
+        let min_atomic = match opts.min_amount.as_deref() {
+            Some(s) => AtomicAmount::parse_decimal_ceil(s.trim(), row.decimals)?,
+            None => AtomicAmount(1),
+        };
+
+        let bal_human = AtomicAmount(live_bal).format_decimal(row.decimals);
+        if live_bal < min_atomic.0 {
+            items.push(SweepItemReport {
+                invoice_id: row.invoice_id.clone(),
+                deposit_address: row.deposit_address.clone(),
+                derivation_index: deriv_idx,
+                asset: row.asset.clone(),
+                contract: row.contract.clone(),
+                live_balance: bal_human,
+                live_balance_atomic: live_bal.to_string(),
+                gas_topup_tx: None,
+                sweep_tx: None,
+                status: "skipped_dust".into(),
+                detail: Some(format!(
+                    "below min_amount {}",
+                    min_atomic.format_decimal(row.decimals)
+                )),
+            });
+            continue;
+        }
+
+        sweepable += 1;
+        eprintln!(
+            "  [idx={deriv_idx:>4}] {}  bal={} {}  (invoice={})",
+            row.deposit_address, bal_human, row.asset, row.invoice_id
+        );
+
+        if !opts.execute {
+            items.push(SweepItemReport {
+                invoice_id: row.invoice_id.clone(),
+                deposit_address: row.deposit_address.clone(),
+                derivation_index: deriv_idx,
+                asset: row.asset.clone(),
+                contract: row.contract.clone(),
+                live_balance: bal_human,
+                live_balance_atomic: live_bal.to_string(),
+                gas_topup_tx: None,
+                sweep_tx: None,
+                status: "planned".into(),
+                detail: Some("dry-run (pass --execute to sign & broadcast)".into()),
+            });
+            continue;
+        }
+
+        // Derive child private key strictly offline and verify address match before signing!
+        let idx_u32 = u32::try_from(deriv_idx)?;
+        let child_key = derive_child_key(
+            opts.chain,
+            idx_u32,
+            sweep_xprv.as_ref().map(SecretString::as_str),
+            sweep_mnemonic.as_ref().map(SecretString::as_str),
+            opts.mnemonic_path.as_deref(),
+        )?;
+        verify_derived_address(opts.chain, &child_key, &row.deposit_address)?;
+
+        match execute_single_sweep(
+            &http,
+            &cfg,
+            &rpc_urls,
+            row,
+            live_bal,
+            &opts.to_address,
+            &child_key,
+            gas_funder_key.as_ref(),
+        )
+        .await
+        {
+            Ok((topup_tx, sweep_tx)) => {
+                executed += 1;
+                info!(
+                    invoice_id = %row.invoice_id,
+                    address = %row.deposit_address,
+                    sweep_tx = %sweep_tx,
+                    gas_topup_tx = ?topup_tx,
+                    "swept deposit address to cold treasury"
+                );
+                items.push(SweepItemReport {
+                    invoice_id: row.invoice_id.clone(),
+                    deposit_address: row.deposit_address.clone(),
+                    derivation_index: deriv_idx,
+                    asset: row.asset.clone(),
+                    contract: row.contract.clone(),
+                    live_balance: bal_human,
+                    live_balance_atomic: live_bal.to_string(),
+                    gas_topup_tx: topup_tx,
+                    sweep_tx: Some(sweep_tx),
+                    status: "swept".into(),
+                    detail: None,
+                });
+                if opts.jitter_secs > 0 {
+                    let delay_ms = rand::thread_rng()
+                        .gen_range(1_000u64..=opts.jitter_secs.saturating_mul(1_000).max(1_000));
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                warn!(
+                    invoice_id = %row.invoice_id,
+                    address = %row.deposit_address,
+                    error = %e,
+                    "sweep failed for address"
+                );
+                items.push(SweepItemReport {
+                    invoice_id: row.invoice_id.clone(),
+                    deposit_address: row.deposit_address.clone(),
+                    derivation_index: deriv_idx,
+                    asset: row.asset.clone(),
+                    contract: row.contract.clone(),
+                    live_balance: bal_human,
+                    live_balance_atomic: live_bal.to_string(),
+                    gas_topup_tx: None,
+                    sweep_tx: None,
+                    status: "failed".into(),
+                    detail: Some(e.to_string()),
+                });
+            }
+        }
+    }
+
+    let report = SweepSummaryReport {
+        network: cfg.server.network,
+        chain: opts.chain,
+        to_address: opts.to_address,
+        dry_run: !opts.execute,
+        inspected: items.len(),
+        sweepable,
+        executed,
+        failed,
+        items,
+    };
+
+    let json_out = serde_json::to_string_pretty(&report)?;
+    if let Some(out_path) = opts.out_receipt {
+        std::fs::write(&out_path, &json_out)?;
+        eprintln!("Wrote sweep report to {}", out_path.display());
+    } else {
+        println!("{json_out}");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_sweep(
+    http: &Client,
+    cfg: &AppConfig,
+    rpc_urls: &[String],
+    row: &SweepExportRow,
+    live_bal: u128,
+    to_address: &str,
+    child_key: &SecretKeyBytes,
+    gas_funder_key: Option<&SecretKeyBytes>,
+) -> Result<(Option<String>, String), SignerError> {
+    if row.chain.is_evm() {
+        let mut topup_tx = None;
+        let sweep_amount = if row.contract.is_some() {
+            // ERC-20 sweep: check native gas balance and auto-fund from gas_funder if needed (120k gas ceiling covers proxy USDT/USDC)
+            let (_, max_fee) = estimate_eip1559_fees(http, rpc_urls).await?;
+            let needed_gas = max_fee.saturating_mul(120_000);
+            let cur_native = get_native_balance(http, rpc_urls, &row.deposit_address).await?;
+            if cur_native < needed_gas {
+                let funder = gas_funder_key.ok_or_else(|| {
+                    SignerError::Permanent(format!(
+                        "ERC-20 sweep from {} needs {} wei gas (has {}); set RIVO_GAS_FUNDER_KEY to auto-fund gas",
+                        row.deposit_address, needed_gas, cur_native
+                    ))
+                })?;
+                let topup_amt = needed_gas.saturating_sub(cur_native).saturating_mul(120) / 100;
+                let topup_intent = TransferIntent {
+                    chain: row.chain,
+                    network: cfg.server.network,
+                    asset: row.chain.native_symbol().to_string(),
+                    contract: None,
+                    decimals: 18,
+                    to_address: row.deposit_address.clone(),
+                    amount_atomic: AtomicAmount(topup_amt),
+                };
+                let receipt =
+                    sign_and_broadcast_evm(http, rpc_urls, &topup_intent, funder, false).await?;
+                // Wait up to 90s for gas top-up confirmation before sweeping ERC-20
+                let mut topup_confirmed = false;
+                for _ in 0..30 {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let c = check_evm_tx_confirmation(http, rpc_urls, &receipt.tx_hash, 1).await?;
+                    if c.confirmed {
+                        topup_confirmed = true;
+                        break;
+                    }
+                    if c.failed_on_chain {
+                        return Err(SignerError::Permanent(format!(
+                            "gas top-up tx {} reverted on-chain",
+                            receipt.tx_hash
+                        )));
+                    }
+                }
+                if !topup_confirmed {
+                    return Err(SignerError::Transient(format!(
+                        "gas top-up tx {} did not confirm within 90s; rerun sweep once confirmed",
+                        receipt.tx_hash
+                    )));
+                }
+                topup_tx = Some(receipt.tx_hash);
+            }
+            live_bal
+        } else {
+            // Native coin sweep: deduct 21k gas reserve with randomized EIP-1559 next-block baseFee buffer (112%–125%)
+            let (_, max_fee) = estimate_eip1559_fees(http, rpc_urls).await?;
+            let reserve_pct: u128 = rand::thread_rng().gen_range(112u128..=125u128);
+            let gas_reserve = max_fee.saturating_mul(21_000).saturating_mul(reserve_pct) / 100;
+            live_bal.checked_sub(gas_reserve).ok_or_else(|| {
+                SignerError::Permanent(format!(
+                    "native balance {live_bal} is lower than 21k gas reserve {gas_reserve}"
+                ))
+            })?
+        };
+
+        let sweep_intent = TransferIntent {
+            chain: row.chain,
+            network: cfg.server.network,
+            asset: row.asset.clone(),
+            contract: row.contract.clone(),
+            decimals: row.decimals,
+            to_address: to_address.to_string(),
+            amount_atomic: AtomicAmount(sweep_amount),
+        };
+        let receipt =
+            sign_and_broadcast_evm(http, rpc_urls, &sweep_intent, child_key, false).await?;
+        Ok((topup_tx, receipt.tx_hash))
+    } else if row.chain == Chain::Tron {
+        let mut topup_tx = None;
+        let sweep_amount = if row.contract.is_some() {
+            // TRC-20 sweep: ensure at least 30 TRX (30_000_000 sun) for energy/bandwidth
+            let cur_trx = get_trx_balance(
+                http,
+                rpc_urls,
+                &cfg.chains.tron.api_key,
+                &row.deposit_address,
+            )
+            .await?;
+            let min_trx = 30_000_000u128;
+            if cur_trx < min_trx {
+                let funder = gas_funder_key.ok_or_else(|| {
+                    SignerError::Permanent(format!(
+                        "TRC-20 sweep from {} needs TRX for energy (has {} sun); set RIVO_GAS_FUNDER_KEY",
+                        row.deposit_address, cur_trx
+                    ))
+                })?;
+                let topup_intent = TransferIntent {
+                    chain: Chain::Tron,
+                    network: cfg.server.network,
+                    asset: "TRX".into(),
+                    contract: None,
+                    decimals: 6,
+                    to_address: row.deposit_address.clone(),
+                    amount_atomic: AtomicAmount(min_trx - cur_trx),
+                };
+                let receipt = sign_and_broadcast_tron(
+                    http,
+                    rpc_urls,
+                    &cfg.chains.tron.api_key,
+                    &topup_intent,
+                    funder,
+                    false,
+                )
+                .await?;
+                // Poll until the TRX energy top-up is actually visible on the deposit address (up to 30s)
+                let mut funded = false;
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let bal = get_trx_balance(
+                        http,
+                        rpc_urls,
+                        &cfg.chains.tron.api_key,
+                        &row.deposit_address,
+                    )
+                    .await
+                    .unwrap_or(0);
+                    if bal >= min_trx {
+                        funded = true;
+                        break;
+                    }
+                }
+                if !funded {
+                    return Err(SignerError::Transient(format!(
+                        "TRON TRX top-up tx {} not yet visible on {} after 30s; rerun sweep shortly",
+                        receipt.tx_hash, row.deposit_address
+                    )));
+                }
+                topup_tx = Some(receipt.tx_hash);
+            }
+            live_bal
+        } else {
+            // Leave 1.1 TRX reserve for bandwidth/activation if needed
+            live_bal.saturating_sub(1_100_000)
+        };
+        if sweep_amount == 0 {
+            return Err(SignerError::Permanent(
+                "balance too low to cover TRON fee".into(),
+            ));
+        }
+        let sweep_intent = TransferIntent {
+            chain: Chain::Tron,
+            network: cfg.server.network,
+            asset: row.asset.clone(),
+            contract: row.contract.clone(),
+            decimals: row.decimals,
+            to_address: to_address.to_string(),
+            amount_atomic: AtomicAmount(sweep_amount),
+        };
+        let receipt = sign_and_broadcast_tron(
+            http,
+            rpc_urls,
+            &cfg.chains.tron.api_key,
+            &sweep_intent,
+            child_key,
+            false,
+        )
+        .await?;
+        Ok((topup_tx, receipt.tx_hash))
+    } else if row.chain == Chain::Sol {
+        // Modern Solana best practice: pass `gas_funder_key` as separate Fee Payer so zero SOL top-up is needed!
+        let fee_payer = gas_funder_key.unwrap_or(child_key);
+        let sweep_amount = if row.contract.is_some() || gas_funder_key.is_some() {
+            live_bal
+        } else {
+            live_bal.saturating_sub(5_000)
+        };
+        if sweep_amount == 0 {
+            return Err(SignerError::Permanent(
+                "Solana balance too low to cover 5000 lamport tx fee".into(),
+            ));
+        }
+        let sweep_intent = TransferIntent {
+            chain: Chain::Sol,
+            network: cfg.server.network,
+            asset: row.asset.clone(),
+            contract: row.contract.clone(),
+            decimals: row.decimals,
+            to_address: to_address.to_string(),
+            amount_atomic: AtomicAmount(sweep_amount),
+        };
+        let receipt =
+            sign_and_broadcast_sol(http, rpc_urls, &sweep_intent, child_key, fee_payer, false)
+                .await?;
+        Ok((None, receipt.tx_hash))
+    } else {
+        Err(SignerError::Permanent(format!(
+            "unsupported sweep chain: {}",
+            row.chain
+        )))
+    }
+}
+
+async fn query_live_balance(
+    http: &Client,
+    cfg: &AppConfig,
+    rpc_urls: &[String],
+    chain: Chain,
+    address: &str,
+    contract: Option<&str>,
+) -> Result<u128, SignerError> {
+    if chain.is_evm() {
+        match contract {
+            Some(c) => get_erc20_balance(http, rpc_urls, c, address).await,
+            None => get_native_balance(http, rpc_urls, address).await,
+        }
+    } else if chain == Chain::Tron {
+        match contract {
+            Some(c) => {
+                get_trc20_balance(http, rpc_urls, &cfg.chains.tron.api_key, c, address).await
+            }
+            None => get_trx_balance(http, rpc_urls, &cfg.chains.tron.api_key, address).await,
+        }
+    } else if chain == Chain::Sol {
+        match contract {
+            Some(mint) => get_spl_balance(http, rpc_urls, address, mint).await,
+            None => get_sol_balance(http, rpc_urls, address).await,
+        }
+    } else {
+        Err(SignerError::Permanent(format!(
+            "balance query not supported for {chain}"
+        )))
+    }
+}
+
+fn rpc_urls_from_app_config(cfg: &AppConfig, chain: Chain) -> Vec<String> {
+    if chain.is_evm() {
+        cfg.chains
+            .evm_configs()
+            .into_iter()
+            .find(|(c, _)| *c == chain)
+            .map(|(_, c)| c.rpc_urls.clone())
+            .unwrap_or_default()
+    } else if chain == Chain::Tron {
+        cfg.chains.tron.api_urls.clone()
+    } else if chain == Chain::Sol {
+        cfg.chains.sol.rpc_urls.clone()
+    } else {
+        Vec::new()
+    }
+}
+
+fn load_gas_funder_key(chain: Chain) -> Result<Option<SecretKeyBytes>, SignerError> {
+    let Ok(val) = std::env::var("RIVO_GAS_FUNDER_KEY") else {
+        return Ok(None);
+    };
+    if val.trim().is_empty() {
+        return Ok(None);
+    }
+    if chain == Chain::Sol {
+        Ok(Some(parse_sol_privkey(&val)?))
+    } else {
+        Ok(Some(parse_hex_privkey(&val)?))
+    }
+}
+
+fn derive_child_key(
+    chain: Chain,
+    index: u32,
+    xprv: Option<&str>,
+    mnemonic: Option<&str>,
+    mnemonic_path: Option<&str>,
+) -> Result<SecretKeyBytes, SignerError> {
+    if chain == Chain::Sol {
+        let phrase = mnemonic.ok_or_else(|| {
+            SignerError::Permanent(
+                "Solana derived sweep requires RIVO_SWEEP_MNEMONIC (SLIP-0010 m/44'/501'/i'/0')"
+                    .into(),
+            )
+        })?;
+        return derive_sol_privkey_from_mnemonic(phrase, index);
+    }
+    if let Some(x) = xprv {
+        return derive_secp256k1_privkey_from_xprv(x, index);
+    }
+    if let Some(m) = mnemonic {
+        let default_prefix = if chain == Chain::Tron {
+            "m/44'/195'/0'/0"
+        } else {
+            "m/44'/60'/0'/0"
+        };
+        let prefix = mnemonic_path.unwrap_or(default_prefix);
+        return derive_secp256k1_privkey_from_mnemonic(m, prefix, index);
+    }
+    Err(SignerError::Permanent(
+        "missing RIVO_SWEEP_XPRV or RIVO_SWEEP_MNEMONIC".into(),
+    ))
+}
+
+fn verify_derived_address(
+    chain: Chain,
+    key: &SecretKeyBytes,
+    expected_address: &str,
+) -> Result<(), SignerError> {
+    let derived = if chain.is_evm() {
+        evm_address_from_key(key)?
+    } else if chain == Chain::Tron {
+        tron_address_from_key(key)?
+    } else if chain == Chain::Sol {
+        sol_address_from_key(key)
+    } else {
+        return Err(SignerError::Permanent(format!(
+            "unsupported verification chain: {chain}"
+        )));
+    };
+    let matches = if chain.is_evm() {
+        derived.eq_ignore_ascii_case(expected_address)
+    } else {
+        derived == expected_address
+    };
+    if !matches {
+        return Err(SignerError::Permanent(format!(
+            "offline key mismatch: derived {derived} != invoice deposit_address {expected_address} (check RIVO_SWEEP_XPRV / RIVO_SWEEP_MNEMONIC / --mnemonic-path)"
+        )));
+    }
+    Ok(())
+}

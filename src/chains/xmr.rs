@@ -1,0 +1,560 @@
+use crate::chains::{ChainAdapter, ChainHealth, TargetAllocationRequest};
+use crate::config::XmrChainConfig;
+use crate::crypto::build_xmr_uri;
+use crate::domain::{
+    AddressMode, AtomicAmount, Chain, ChainError, DepositTarget, Invoice, Network, ObservedTransfer,
+};
+use crate::storage::Storage;
+use crate::xmr_crypto::{ParsedOutput, XmrViewKeys, decode_hex32, scan_tx_outputs};
+use async_trait::async_trait;
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use tokio::sync::RwLock;
+use tracing::{debug, warn};
+
+const MAX_BLOCK_CACHE: usize = 128;
+
+#[derive(Clone)]
+struct CachedTx {
+    tx_hash: String,
+    extra: Vec<u8>,
+    outputs: Vec<OwnedOutput>,
+}
+
+#[derive(Clone)]
+struct OwnedOutput {
+    index: usize,
+    target_key: [u8; 32],
+    view_tag: Option<u8>,
+    plain_amount: u64,
+    encrypted_amount8: Option<[u8; 8]>,
+    commitment: Option<[u8; 32]>,
+    rct_type: u8,
+}
+
+pub struct XmrAdapter {
+    network: Network,
+    cfg: XmrChainConfig,
+    keys: XmrViewKeys,
+    http: Client,
+    /// Lightweight in-memory block cache (height -> parsed non-coinbase txs) to avoid re-fetching the same block from remote monerod
+    block_cache: Arc<RwLock<BTreeMap<u64, Vec<CachedTx>>>>,
+}
+
+impl XmrAdapter {
+    pub fn new(network: Network, cfg: XmrChainConfig, http: Client) -> Result<Self, ChainError> {
+        let keys = XmrViewKeys::from_hex(&cfg.public_spend_key, &cfg.private_view_key)
+            .map_err(|e| ChainError::Permanent(e.to_string()))?;
+        Ok(Self {
+            network,
+            cfg,
+            keys,
+            http,
+            block_cache: Arc::new(RwLock::new(BTreeMap::new())),
+        })
+    }
+
+    async fn daemon_json_rpc(&self, method: &str, params: Value) -> Result<Value, ChainError> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": "0",
+            "method": method,
+            "params": params,
+        });
+        let mut last_err = String::new();
+        for (i, base) in self.cfg.daemon_urls.iter().enumerate() {
+            let url = format!("{}/json_rpc", base.trim_end_matches('/'));
+            match self.http.post(&url).json(&body).send().await {
+                Ok(resp) => match resp.error_for_status() {
+                    Ok(ok) => match ok.json::<DaemonRpcResp>().await {
+                        Ok(parsed) => {
+                            if let Some(err) = parsed.error {
+                                last_err = format!("monerod error {}: {}", err.code, err.message);
+                            } else if let Some(result) = parsed.result {
+                                return Ok(result);
+                            } else {
+                                last_err = "empty monerod result".into();
+                            }
+                        }
+                        Err(e) => last_err = e.to_string(),
+                    },
+                    Err(e) => last_err = e.to_string(),
+                },
+                Err(e) => last_err = e.to_string(),
+            }
+            if i + 1 < self.cfg.daemon_urls.len() {
+                warn!(chain = "xmr", method, url, error = %last_err, "monerod json_rpc failed, failing over");
+            }
+        }
+        Err(ChainError::Transient(format!(
+            "monerod {method} failed: {last_err}"
+        )))
+    }
+
+    async fn daemon_post(&self, endpoint: &str, body: Value) -> Result<Value, ChainError> {
+        let mut last_err = String::new();
+        for (i, base) in self.cfg.daemon_urls.iter().enumerate() {
+            let url = format!("{}{endpoint}", base.trim_end_matches('/'));
+            match self.http.post(&url).json(&body).send().await {
+                Ok(resp) => match resp.error_for_status() {
+                    Ok(ok) => match ok.json::<Value>().await {
+                        Ok(val) => return Ok(val),
+                        Err(e) => last_err = e.to_string(),
+                    },
+                    Err(e) => last_err = e.to_string(),
+                },
+                Err(e) => last_err = e.to_string(),
+            }
+            if i + 1 < self.cfg.daemon_urls.len() {
+                warn!(chain = "xmr", endpoint, url, error = %last_err, "monerod endpoint failed, failing over");
+            }
+        }
+        Err(ChainError::Transient(format!(
+            "monerod {endpoint} failed: {last_err}"
+        )))
+    }
+
+    async fn tip_height(&self) -> Result<u64, ChainError> {
+        let v = self.daemon_json_rpc("get_block_count", json!({})).await?;
+        let count = v
+            .get("count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ChainError::Transient("missing count in get_block_count".into()))?;
+        Ok(count.saturating_sub(1))
+    }
+
+    async fn load_block_txs(&self, height: u64, tip: u64) -> Result<Vec<CachedTx>, ChainError> {
+        // Never cache blocks near the chain tip; short Monero reorgs could otherwise serve stale double-spent txs as confirmed
+        let safe_depth = self.cfg.confirmations.max(10);
+        let cacheable = tip.saturating_sub(height) >= safe_depth;
+
+        if cacheable && let Some(hit) = self.block_cache.read().await.get(&height).cloned() {
+            return Ok(hit);
+        }
+
+        let blk = self
+            .daemon_json_rpc("get_block", json!({ "height": height }))
+            .await?;
+        let tx_hashes: Vec<String> = blk
+            .get("tx_hashes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let parsed_txs = if tx_hashes.is_empty() {
+            Vec::new()
+        } else {
+            self.fetch_and_parse_txs(&tx_hashes).await?
+        };
+
+        if cacheable {
+            let mut cache = self.block_cache.write().await;
+            cache.insert(height, parsed_txs.clone());
+            while cache.len() > MAX_BLOCK_CACHE {
+                if let Some(oldest) = cache.keys().next().copied() {
+                    cache.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        Ok(parsed_txs)
+    }
+
+    async fn fetch_and_parse_txs(&self, hashes: &[String]) -> Result<Vec<CachedTx>, ChainError> {
+        let raw = self
+            .daemon_post(
+                "/get_transactions",
+                json!({
+                    "txs_hashes": hashes,
+                    "decode_as_json": true,
+                }),
+            )
+            .await?;
+
+        let txs = raw
+            .get("txs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut out = Vec::with_capacity(txs.len());
+        for entry in txs {
+            let Some(tx_hash) = entry.get("tx_hash").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(as_json) = entry.get("as_json").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(cached) = parse_monero_tx_json(tx_hash, as_json) {
+                out.push(cached);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn fetch_txpool_txs(&self) -> Vec<CachedTx> {
+        let Ok(raw) = self.daemon_post("/get_transaction_pool", json!({})).await else {
+            debug!("monerod /get_transaction_pool unavailable on this node; skipping 0-conf pool");
+            return Vec::new();
+        };
+        let Some(txs) = raw.get("transactions").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in txs {
+            let Some(tx_hash) = entry.get("id_hash").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(tx_json) = entry.get("tx_json").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(cached) = parse_monero_tx_json(tx_hash, tx_json) {
+                out.push(cached);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Deserialize)]
+struct DaemonRpcResp {
+    result: Option<Value>,
+    error: Option<DaemonRpcErr>,
+}
+
+#[derive(Deserialize)]
+struct DaemonRpcErr {
+    code: i64,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct MoneroTxJson {
+    #[serde(default)]
+    vout: Vec<MoneroVout>,
+    #[serde(default)]
+    extra: Vec<u8>,
+    rct_signatures: Option<MoneroRctSig>,
+}
+
+#[derive(Deserialize)]
+struct MoneroVout {
+    #[serde(default)]
+    amount: u64,
+    target: MoneroTarget,
+}
+
+#[derive(Deserialize)]
+struct MoneroTarget {
+    key: Option<String>,
+    tagged_key: Option<MoneroTaggedKey>,
+}
+
+#[derive(Deserialize)]
+struct MoneroTaggedKey {
+    key: String,
+    view_tag: String,
+}
+
+#[derive(Deserialize)]
+struct MoneroRctSig {
+    #[serde(rename = "type", default)]
+    rct_type: u8,
+    #[serde(rename = "ecdhInfo", default)]
+    ecdh_info: Vec<MoneroEcdhInfo>,
+    #[serde(rename = "outPk", default)]
+    out_pk: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct MoneroEcdhInfo {
+    amount: Option<String>,
+}
+
+fn parse_monero_tx_json(tx_hash: &str, as_json: &str) -> Option<CachedTx> {
+    let parsed: MoneroTxJson = serde_json::from_str(as_json).ok()?;
+    let rct_type = parsed
+        .rct_signatures
+        .as_ref()
+        .map(|r| r.rct_type)
+        .unwrap_or(0);
+
+    let mut outputs = Vec::with_capacity(parsed.vout.len());
+    for (idx, vout) in parsed.vout.into_iter().enumerate() {
+        let (key_hex, view_tag) = if let Some(tk) = vout.target.tagged_key {
+            let vt = u8::from_str_radix(tk.view_tag.trim(), 16).ok();
+            (tk.key, vt)
+        } else if let Some(k) = vout.target.key {
+            (k, None)
+        } else {
+            continue;
+        };
+
+        let Ok(target_key) = decode_hex32(&key_hex, "vout.key") else {
+            continue;
+        };
+
+        let encrypted_amount8 = parsed
+            .rct_signatures
+            .as_ref()
+            .and_then(|r| r.ecdh_info.get(idx))
+            .and_then(|e| e.amount.as_deref())
+            .and_then(|h| hex::decode(h.trim()).ok())
+            .and_then(|b| <[u8; 8]>::try_from(b).ok());
+
+        let commitment = parsed
+            .rct_signatures
+            .as_ref()
+            .and_then(|r| r.out_pk.get(idx))
+            .and_then(|h| decode_hex32(h, "outPk").ok());
+
+        outputs.push(OwnedOutput {
+            index: idx,
+            target_key,
+            view_tag,
+            plain_amount: vout.amount,
+            encrypted_amount8,
+            commitment,
+            rct_type,
+        });
+    }
+
+    Some(CachedTx {
+        tx_hash: tx_hash.to_string(),
+        extra: parsed.extra,
+        outputs,
+    })
+}
+
+fn scan_cached_tx(
+    keys: &XmrViewKeys,
+    tx: &CachedTx,
+    watched_spend_keys: &HashMap<[u8; 32], String>,
+) -> Vec<(String, i64, u64)> {
+    let borrowed: Vec<ParsedOutput<'_>> = tx
+        .outputs
+        .iter()
+        .map(|o| ParsedOutput {
+            index: o.index,
+            target_key: o.target_key,
+            view_tag: o.view_tag,
+            plain_amount: o.plain_amount,
+            encrypted_amount8: o.encrypted_amount8,
+            commitment: o.commitment,
+            rct_type: o.rct_type,
+            _marker: std::marker::PhantomData,
+        })
+        .collect();
+
+    scan_tx_outputs(keys, &tx.extra, &borrowed, watched_spend_keys)
+        .into_iter()
+        .map(|m| (m.invoice_id, m.output_index, m.amount_piconero))
+        .collect()
+}
+
+#[async_trait]
+impl ChainAdapter for XmrAdapter {
+    async fn allocate_target(
+        &self,
+        req: TargetAllocationRequest<'_>,
+        storage: &Storage,
+    ) -> Result<DepositTarget, ChainError> {
+        if req.address_mode == AddressMode::TreasuryAmount {
+            return Err(ChainError::Permanent(
+                "treasury_amount mode is not applicable on Monero (subaddresses are already zero-sweep)".into(),
+            ));
+        }
+        // Atomically increment minor index starting at 1 (guarantees subaddress allocation with no gaps or collisions)
+        let minor_i64 = storage
+            .reserve_next_derivation_index(Chain::Xmr, self.network, 1)
+            .await
+            .map_err(|e| ChainError::Transient(format!("reserve xmr subaddr index: {e}")))?;
+        let minor_u32 = u32::try_from(minor_i64)
+            .map_err(|_| ChainError::Permanent("xmr subaddress minor index overflow".into()))?;
+
+        let (subaddr, spend_d_hex) = self
+            .keys
+            .derive_subaddress(self.network, self.cfg.account_index, minor_u32)
+            .map_err(|e| ChainError::Permanent(e.to_string()))?;
+
+        let expected_dec = req.expected.format_decimal(req.asset.decimals);
+        let payment_uri = build_xmr_uri(&subaddr, &expected_dec);
+
+        Ok(DepositTarget {
+            deposit_address: subaddr,
+            watch_address: spend_d_hex,
+            payment_ref: None,
+            payment_uri,
+            sol_mode: None,
+            address_mode: AddressMode::Derived,
+            adjusted_expected_atomic: None,
+            derivation_index: Some(minor_i64),
+        })
+    }
+
+    async fn check_invoices(
+        &self,
+        invoices: &[Invoice],
+    ) -> Result<HashMap<String, Vec<ObservedTransfer>>, ChainError> {
+        let mut results: HashMap<String, Vec<ObservedTransfer>> = HashMap::new();
+        if invoices.is_empty() {
+            return Ok(results);
+        }
+
+        let mut watched_spend_keys: HashMap<[u8; 32], String> =
+            HashMap::with_capacity(invoices.len());
+        let mut invoice_req_confs: HashMap<String, u64> = HashMap::with_capacity(invoices.len());
+        let mut oldest_created = i64::MAX;
+
+        for inv in invoices {
+            if let Ok(d_bytes) = decode_hex32(&inv.watch_address, "watch_address") {
+                watched_spend_keys.insert(d_bytes, inv.id.clone());
+                invoice_req_confs.insert(inv.id.clone(), inv.required_confirmations);
+                oldest_created = oldest_created.min(inv.created_at);
+            }
+        }
+        if watched_spend_keys.is_empty() {
+            return Ok(results);
+        }
+
+        let tip = self.tip_height().await?;
+        // Estimate block lookback from the oldest active invoice (Monero ~120s/block), capped by lookback_blocks
+        let age_secs = chrono::Utc::now()
+            .timestamp()
+            .saturating_sub(oldest_created)
+            .max(0) as u64;
+        let needed_blocks = ((age_secs / 100) + 4).clamp(4, self.cfg.lookback_blocks.max(4));
+        let start_height = tip.saturating_sub(needed_blocks);
+
+        // 1. Scan recent mined blocks (only deep blocks >= max(confs, 10) use block_cache to prevent reorg poisoning)
+        for height in start_height..=tip {
+            let txs = self.load_block_txs(height, tip).await?;
+            let confs = tip.saturating_sub(height) + 1;
+            for tx in &txs {
+                for (inv_id, out_idx, amount) in scan_cached_tx(&self.keys, tx, &watched_spend_keys)
+                {
+                    let req_conf = invoice_req_confs
+                        .get(&inv_id)
+                        .copied()
+                        .unwrap_or(self.cfg.confirmations);
+                    results.entry(inv_id).or_default().push(ObservedTransfer {
+                        tx_hash: tx.tx_hash.clone(),
+                        output_index: out_idx,
+                        amount: AtomicAmount(u128::from(amount)),
+                        block_height: Some(height as i64),
+                        block_hash: None,
+                        confirmations: confs,
+                        is_confirmed: confs >= req_conf,
+                    });
+                }
+            }
+        }
+
+        // 2. Best-effort txpool scan (0-conf fast detection; silently skipped on restricted public nodes)
+        let pool_txs = self.fetch_txpool_txs().await;
+        for tx in &pool_txs {
+            for (inv_id, out_idx, amount) in scan_cached_tx(&self.keys, tx, &watched_spend_keys) {
+                results.entry(inv_id).or_default().push(ObservedTransfer {
+                    tx_hash: tx.tx_hash.clone(),
+                    output_index: out_idx,
+                    amount: AtomicAmount(u128::from(amount)),
+                    block_height: None,
+                    block_hash: None,
+                    confirmations: 0,
+                    is_confirmed: false,
+                });
+            }
+        }
+
+        Ok(results)
+    }
+
+    async fn verify_tx_for_invoice(
+        &self,
+        invoice: &Invoice,
+        tx_hash: &str,
+    ) -> Result<Vec<ObservedTransfer>, ChainError> {
+        let d_bytes = decode_hex32(&invoice.watch_address, "watch_address")
+            .map_err(|e| ChainError::Permanent(e.to_string()))?;
+        let mut watched = HashMap::new();
+        watched.insert(d_bytes, invoice.id.clone());
+
+        let raw = self
+            .daemon_post(
+                "/get_transactions",
+                json!({ "txs_hashes": [tx_hash], "decode_as_json": true }),
+            )
+            .await?;
+        let entry = raw
+            .get("txs")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .ok_or_else(|| ChainError::Permanent("XMR transaction not found on daemon".into()))?;
+        let as_json = entry
+            .get("as_json")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ChainError::Permanent("missing XMR tx as_json".into()))?;
+        let blk_height = entry.get("block_height").and_then(Value::as_i64);
+        let confs = entry
+            .get("confirmations")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let in_pool = entry
+            .get("in_pool")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let cached = parse_monero_tx_json(tx_hash, as_json)
+            .ok_or_else(|| ChainError::Permanent("failed to parse XMR tx json".into()))?;
+        let hits = scan_cached_tx(&self.keys, &cached, &watched);
+        if hits.is_empty() {
+            return Err(ChainError::Permanent(
+                "XMR transaction outputs do not match this invoice's subaddress".into(),
+            ));
+        }
+
+        Ok(hits
+            .into_iter()
+            .map(|(_, out_idx, amt)| ObservedTransfer {
+                tx_hash: tx_hash.to_string(),
+                output_index: out_idx,
+                amount: AtomicAmount(u128::from(amt)),
+                block_height: if in_pool { None } else { blk_height },
+                block_hash: None,
+                confirmations: confs,
+                is_confirmed: !in_pool && confs >= invoice.required_confirmations,
+            })
+            .collect())
+    }
+
+    async fn health_check(&self) -> ChainHealth {
+        let label = self.network.chain_network_label(Chain::Xmr).to_string();
+        match self.tip_height().await {
+            Ok(tip) => ChainHealth {
+                chain: Chain::Xmr,
+                network: label,
+                enabled: true,
+                healthy: true,
+                tip_height: Some(tip),
+                error: None,
+            },
+            Err(e) => ChainHealth {
+                chain: Chain::Xmr,
+                network: label,
+                enabled: true,
+                healthy: false,
+                tip_height: None,
+                error: Some(e.to_string()),
+            },
+        }
+    }
+}

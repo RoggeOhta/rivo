@@ -1,0 +1,27 @@
+services:
+  rivo:
+    build: .
+    image: rivo:latest
+    container_name: rivo
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      RIVO_BIND: "0.0.0.0:8080"
+      RIVO_DB_PATH: "/app/data/rivo.db"
+      RIVO_HEADLESS: "true"
+      RUST_LOG: "info"
+      # For mainnet, inject secrets via environment variables or an env_file:
+      # RIVO_API_KEY: "${RIVO_API_KEY}"
+      # RIVO_ADMIN_KEY: "${RIVO_ADMIN_KEY}"
+      # RIVO_WEBHOOK_SECRET: "${RIVO_WEBHOOK_SECRET}"
+    volumes:
+      - rivo-data:/app/data
+      # To run mainnet, mount your local config.mainnet.toml and override command:
+      # - ./config.mainnet.toml:/app/config.toml:ro
+      # Optional: mount your own private checkout UI build directory and set static_dir + RIVO_HEADLESS=false:
+      # - ./custom-ui-dist:/app/static:ro
+    # command: ["serve", "--config", "/app/config.toml"]
+
+volumes:
+  rivo-data:

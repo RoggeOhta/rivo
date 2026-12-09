@@ -1,0 +1,209 @@
+[server]
+bind = "127.0.0.1:8080"
+network = "testnet" # testnet | mainnet (strictly isolated, never mix)
+api_key = "dev-api-key"
+# api_keys = ["old-api-key-during-rotation"]
+admin_key = "dev-admin-key"
+# admin_keys = ["old-admin-key-during-rotation"]
+webhook_secret = "whsec_dev_secret"
+# webhook_secrets = ["whsec_previous_secret"] # Dual-sign during secret rotation
+db_path = "./data/rivo-testnet.db"
+# headless = true                 # Set true (or RIVO_HEADLESS=true) for pure API-only backend mode: disables all static UI and requires merchant auth on every invoice/session/SSE/catalog route
+# static_dir = "./static"         # Optional: point to your own built SPA directory when headless = false
+invoice_ttl_secs = 900          # Invoice TTL: 15 minutes
+tolerance_bps = 50              # Underpayment tolerance: 0.5% (50 bps)
+create_invoice_rpm = 60         # Sliding-window rate limit per API key (0 = disabled)
+max_pending_invoices = 500      # Cap on concurrent active invoices (0 = disabled)
+max_watchable_invoices = 5000   # Cap on total watchable invoices incl. grace window (0 = disabled)
+max_sse_connections = 512       # Global concurrent SSE stream limit (0 = disabled)
+max_sse_per_invoice = 16        # Per-invoice concurrent SSE stream limit (0 = disabled)
+min_fiat_amount = "0.50"        # Prevent dust invoices below sweep gas cost
+max_fiat_amount = "50000.00"    # Single-invoice upper bound
+cors_allowed_origins = ["http://127.0.0.1:5173", "http://localhost:5173"]
+# trusted_proxies = ["127.0.0.1", "::1"] # Only trust X-Forwarded-For when TCP peer is listed here
+# allow_private_webhooks defaults to true on testnet and false on mainnet (blocks SSRF to RFC1918/loopback/metadata)
+# webhook_allowed_hosts = ["shop.example.com", "*.partner.example"]
+# expose_admin_ui = true          # Defaults to true on testnet and false on mainnet (returns 404 on / and /admin)
+# expose_public_catalog = true    # Defaults to true on testnet and false on mainnet (requires auth for /v1/assets & /v1/rates)
+# webhook_header_prefix = "X-Webhook" # Outbound headers: {prefix}-{Event-Id,Event-Type,Timestamp,Signature}
+# http_user_agent = "Mozilla/5.0 (compatible)" # Neutral outbound User-Agent for RPC, pricing, and webhook calls
+
+[branding]
+merchant_name = "Demo Store"
+# support_url = "https://t.me/your_support"
+
+[alerts]
+enabled = false
+telegram_bot_token = ""         # Env override: RIVO_TELEGRAM_BOT_TOKEN
+telegram_chat_id = ""           # Env override: RIVO_TELEGRAM_CHAT_ID
+webhook_url = ""                # Env override: RIVO_ALERT_WEBHOOK_URL
+notify_on_paid = false          # Set true to also alert on normal invoice.paid
+
+[watcher]
+active_poll_secs = 10           # Polling interval while active invoices exist
+grace_poll_secs = 120           # Polling interval for post-expiry / post-cancel grace window
+grace_window_hours = 24         # Grace window duration to catch late on-chain deposits
+
+[pricing]
+cache_ttl_secs = 30
+max_stale_secs = 300
+stablecoin_peg_usd = true       # Peg USDT/USDC to USD 1:1 by default (set false for live market rate)
+spread_bps = 0                  # Optional markup on volatile assets (e.g. 50 = +0.50% crypto amount)
+stablecoin_spread_bps = 0       # Separate markup on USDT/USDC (keep 0 to match exact USD sticker price)
+quote_fiat_currencies = ["USD", "EUR", "CNY"]
+
+[chains.eth]
+enabled = true
+rpc_urls = ["https://ethereum-sepolia-rpc.publicnode.com"]
+confirmations = 6
+# Example testnet xPub (replace with your own watch-only Account/Change xPub before deployment)
+xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
+# Optional zero-sweep single-address unique-amount mode for small ERC-20 deposits (still 100% Watch-Only):
+# address_mode = "derived"        # "derived" | "treasury_amount"
+# treasury_address = "0x..."      # Cold wallet receiving ERC-20 directly with unique exact suffix
+# treasury_max_fiat = "25"        # Auto-use treasury_amount for orders <= 25 fiat; larger orders stay on xPub derived
+[[chains.eth.tokens]]
+symbol = "USDT"
+contract = "0x7169D38820dfd117C3FA1f22a697dBA58d90BA06" # Sepolia test USDT contract
+decimals = 6
+
+# Additional EVM chains (all EVM chains share one global monotonic derivation_index to prevent cross-chain collisions)
+[chains.base]
+enabled = false
+rpc_urls = ["https://sepolia.base.org"]
+confirmations = 6
+xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
+[[chains.base.tokens]]
+symbol = "USDC"
+contract = "0x036CbD53842c5426634e7929541eC2318f3dCF7e" # Base Sepolia USDC
+decimals = 6
+
+[chains.bsc]
+enabled = false
+rpc_urls = ["https://data-seed-prebsc-1-s1.bnbchain.org:8545"]
+confirmations = 12
+xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
+
+[chains.arbitrum]
+enabled = false
+rpc_urls = ["https://sepolia-rollup.arbitrum.io/rpc"]
+confirmations = 12
+xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
+
+[chains.polygon]
+enabled = false
+rpc_urls = ["https://rpc-amoy.polygon.technology"]
+confirmations = 12
+xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
+
+[chains.tron]
+enabled = true
+api_urls = ["https://nile.trongrid.io"]
+api_key = "" # Optional TronGrid API Key
+confirmations = 19
+xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
+# Optional zero-sweep single-address unique-amount mode for TRON TRX / TRC-20:
+# address_mode = "derived"        # "derived" | "treasury_amount"
+# treasury_address = "T..."       # Cold wallet receiving directly with unique exact suffix
+# treasury_max_fiat = "25"
+[[chains.tron.tokens]]
+symbol = "USDT"
+contract = "TXYZopYRdj2D9XRtbG411XZZ3kM5VkAeBf" # Official Nile test USDT
+decimals = 6
+
+[chains.sol]
+enabled = true
+rpc_urls = ["https://api.devnet.solana.com"]
+default_mode = "reference" # reference | derived
+allow_checkout_derived = true # Allow public /checkout/{session} buyers to pick derived mode when pool has addresses
+treasury_address = "11111111111111111111111111111111" # Replace with your Devnet treasury address
+pool_low_watermark = 20
+[[chains.sol.tokens]]
+symbol = "USDC"
+mint = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU" # Devnet USDC
+decimals = 6
+
+[chains.xmr]
+enabled = true
+daemon_urls = [
+  "http://stagenet.xmr-tw.org:38081",
+  "http://node.monerodevs.org:38089",
+]
+# Watch-only keys (public spend key + private view key, zero spend capability; replace with your Stagenet/Mainnet wallet keys)
+public_spend_key = "886e2f97ace46e09dd9893d29d3577b476e4a8f341b6d21f5e0c2b4f2128725b"
+private_view_key = "2222222222222222222222222222222222222222222222222222222222222202"
+account_index = 0
+confirmations = 2
+lookback_blocks = 60
+
+[epay]
+enabled = true
+pid = "1001"
+key = "dev-epay-secret"
+fiat_currency = "USD" # Set to CNY for CNY-denominated storefronts; defaults to USD on testnet
+public_base_url = "http://127.0.0.1:8080"
+use_checkout_session = false # Set true to let buyers pick chain/asset on /checkout/{id} when type="crypto" or unmapped
+
+# Default fallback channel when an external storefront passes an unmapped payment type
+[epay.default_channel]
+chain = "tron"
+asset = "USDT"
+
+# Map external EPay `type` values to chain/asset pairs (supports custom names or reusing alipay/wxpay slots)
+[epay.channels.tron_usdt]
+chain = "tron"
+asset = "USDT"
+
+[epay.channels.eth_usdt]
+chain = "eth"
+asset = "USDT"
+
+[epay.channels.sol_usdc]
+chain = "sol"
+asset = "USDC"
+sol_mode = "reference"
+
+[epay.channels.sol_usdc_cex]
+chain = "sol"
+asset = "USDC"
+sol_mode = "derived"
+
+[epay.channels.xmr]
+chain = "xmr"
+asset = "XMR"
+
+# Optional isolated Payout / Refund Intent queue (disabled by default; public gateway stays 100% zero-key)
+# Enable this and run `rivo signer --config config.signer.example.toml` on an isolated internal host to execute refunds/withdrawals.
+[payouts]
+enabled = false
+signer_key = "dev-signer-key-isolated" # Dedicated X-Signer-Key (override with RIVO_SIGNER_KEY; must be >= 16 chars on mainnet)
+lease_ttl_secs = 120
+max_attempts = 5
+
+[payouts.policy]
+allowed_chains = ["eth", "base", "bsc", "arbitrum", "polygon", "tron", "sol"]
+allowed_kinds = ["refund", "withdrawal", "sweep"]
+require_allowlist = false
+destination_allowlist = []
+
+[payouts.policy.max_single_amount]
+USDT = "500"
+USDC = "500"
+ETH = "0.25"
+TRX = "2000"
+SOL = "5"
+
+[payouts.policy.max_daily_amount]
+USDT = "2000"
+USDC = "2000"
+ETH = "1.0"
+TRX = "10000"
+SOL = "20"
+
+[payouts.policy.auto_approve_max_amount]
+USDT = "25"
+USDC = "25"
+
+[epay.channels.usdt]
+chain = "tron"
+asset = "USDT"

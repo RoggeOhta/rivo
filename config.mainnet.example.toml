@@ -1,0 +1,236 @@
+# Rivo Mainnet Configuration Template
+#
+# USAGE:
+#   1. Copy this file to `config.mainnet.toml` (gitignored by default):
+#        cp config.mainnet.example.toml config.mainnet.toml
+#   2. Replace ALL placeholder keys/xPubs/addresses below, or inject secrets via env vars:
+#        RIVO_API_KEY, RIVO_ADMIN_KEY, RIVO_WEBHOOK_SECRET, RIVO_SIGNER_KEY,
+#        RIVO_EPAY_KEY, RIVO_TRON_API_KEY, RIVO_XMR_PUBLIC_SPEND_KEY, RIVO_XMR_PRIVATE_VIEW_KEY
+#   3. Rivo's mainnet safety guard refuses to start until all placeholder credentials & sample keys are replaced.
+#   4. Always verify offline that derived addresses match your cold wallet before accepting real funds.
+
+[server]
+bind = "127.0.0.1:8080" # Place behind a TLS reverse proxy (Caddy/Nginx); bind 0.0.0.0:8080 inside Docker
+network = "mainnet"
+api_key = "dev-replace-via-RIVO_API_KEY"         # >= 16 chars; prefer RIVO_API_KEY env var
+# api_keys = []                                  # Optional secondary keys during zero-downtime rotation
+admin_key = "dev-replace-via-RIVO_ADMIN_KEY"     # >= 16 chars; prefer RIVO_ADMIN_KEY env var
+# admin_keys = []
+webhook_secret = "whsec_dev_replace_me"          # >= 16 chars; prefer RIVO_WEBHOOK_SECRET env var
+# webhook_secrets = []                           # Dual-sign during webhook secret rotation
+db_path = "./data/rivo-mainnet.db"
+headless = true                 # Recommended on mainnet: pure API-only engine behind your own backend/UI so payers never interact with Rivo directly
+# static_dir = "./static"       # Optional: mount your own private UI build directory and set headless = false if hosting a checkout page directly
+invoice_ttl_secs = 900          # 15 minutes
+tolerance_bps = 50              # 0.50% underpayment tolerance
+create_invoice_rpm = 60         # Per-API-key sliding window rate limit (0 = disabled)
+max_pending_invoices = 500
+max_watchable_invoices = 5000
+max_sse_connections = 512
+max_sse_per_invoice = 16
+min_fiat_amount = "1.00"        # Prevent dust below sweep gas cost
+max_fiat_amount = "50000.00"
+cors_allowed_origins = []       # e.g. ["https://pay.your-domain.com"]
+trusted_proxies = ["127.0.0.1", "::1"]
+# allow_private_webhooks defaults to false on mainnet (blocks RFC1918/loopback/metadata SSRF)
+# webhook_allowed_hosts = ["shop.your-domain.com"]
+# expose_admin_ui defaults to false on mainnet (returns 404 on / and /admin; buyer /pay/* and /checkout/* remain accessible)
+# expose_public_catalog defaults to false on mainnet (requires X-Api-Key / X-Admin-Key for /v1/assets and /v1/rates)
+# webhook_header_prefix = "X-Webhook" # Outbound headers: {prefix}-{Event-Id,Event-Type,Timestamp,Signature}
+# http_user_agent = "Mozilla/5.0 (compatible)"
+
+[branding]
+merchant_name = "Your Store Name"
+# support_url = "https://t.me/your_support"
+
+[alerts]
+enabled = false
+telegram_bot_token = ""         # Env override: RIVO_TELEGRAM_BOT_TOKEN
+telegram_chat_id = ""           # Env override: RIVO_TELEGRAM_CHAT_ID
+webhook_url = ""                # Env override: RIVO_ALERT_WEBHOOK_URL
+notify_on_paid = false
+
+[watcher]
+active_poll_secs = 10
+grace_poll_secs = 120
+grace_window_hours = 24
+
+[pricing]
+cache_ttl_secs = 30
+max_stale_secs = 300
+stablecoin_peg_usd = true
+spread_bps = 50                 # +0.50% volatility buffer on non-stablecoin assets (adjust as needed)
+stablecoin_spread_bps = 0
+quote_fiat_currencies = ["USD", "EUR", "CNY"]
+
+# ---------- EVM Chains (shared global monotonic derivation_index across all EVM chains) ----------
+
+[chains.eth]
+enabled = true
+rpc_urls = [
+  "https://ethereum-rpc.publicnode.com",
+  # Add a dedicated/paid RPC (Alchemy/Infura/QuickNode/self-hosted) for production reliability
+]
+confirmations = 12
+xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
+# Optional zero-sweep single-address unique-amount mode for small ERC-20 orders:
+# address_mode = "derived"
+# treasury_address = "0xYOUR_COLD_WALLET"
+# treasury_max_fiat = "50"
+[[chains.eth.tokens]]
+symbol = "USDT"
+contract = "0xdAC17F958D2ee523a2206206994597C13D831ec7"
+decimals = 6
+[[chains.eth.tokens]]
+symbol = "USDC"
+contract = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+decimals = 6
+
+[chains.base]
+enabled = false
+rpc_urls = ["https://mainnet.base.org"]
+confirmations = 12
+xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
+[[chains.base.tokens]]
+symbol = "USDC"
+contract = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+decimals = 6
+
+[chains.bsc]
+enabled = false
+rpc_urls = ["https://bsc-dataseed.binance.org"]
+confirmations = 15
+xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
+[[chains.bsc.tokens]]
+symbol = "USDT"
+contract = "0x55d398326f99059fF775485246999027B3197955"
+decimals = 18
+[[chains.bsc.tokens]]
+symbol = "USDC"
+contract = "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d"
+decimals = 18
+
+[chains.arbitrum]
+enabled = false
+rpc_urls = ["https://arb1.arbitrum.io/rpc"]
+confirmations = 20
+xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
+[[chains.arbitrum.tokens]]
+symbol = "USDT"
+contract = "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9"
+decimals = 6
+[[chains.arbitrum.tokens]]
+symbol = "USDC"
+contract = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831"
+decimals = 6
+
+[chains.polygon]
+enabled = false
+rpc_urls = ["https://polygon-rpc.com"]
+confirmations = 32
+xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
+[[chains.polygon.tokens]]
+symbol = "USDT"
+contract = "0xc2132D05D31c914a87C6611C10748AEb04B58e8F"
+decimals = 6
+[[chains.polygon.tokens]]
+symbol = "USDC"
+contract = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
+decimals = 6
+
+# ---------- TRON ----------
+
+[chains.tron]
+enabled = true
+api_urls = ["https://api.trongrid.io"]
+api_key = ""                    # Strongly recommended on mainnet; env override: RIVO_TRON_API_KEY
+confirmations = 19
+xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
+# address_mode = "derived"
+# treasury_address = "T_YOUR_COLD_WALLET"
+# treasury_max_fiat = "50"
+[[chains.tron.tokens]]
+symbol = "USDT"
+contract = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+decimals = 6
+
+# ---------- Solana ----------
+
+[chains.sol]
+enabled = true
+rpc_urls = [
+  "https://api.mainnet-beta.solana.com",
+  # Use a dedicated RPC provider (Helius/QuickNode/Triton) for production throughput
+]
+default_mode = "reference"      # reference | derived
+allow_checkout_derived = true
+treasury_address = "11111111111111111111111111111111" # REPLACE with your mainnet Solana cold wallet
+pool_low_watermark = 20
+[[chains.sol.tokens]]
+symbol = "USDC"
+mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+decimals = 6
+[[chains.sol.tokens]]
+symbol = "USDT"
+mint = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+decimals = 6
+
+# ---------- Monero (Watch-Only) ----------
+
+[chains.xmr]
+enabled = false
+daemon_urls = [
+  "http://127.0.0.1:18081",     # Strongly recommended: your own synced monerod or trusted remote node
+]
+# Watch-only keys (zero spend capability; prefer RIVO_XMR_PUBLIC_SPEND_KEY / RIVO_XMR_PRIVATE_VIEW_KEY)
+public_spend_key = "886e2f97ace46e09dd9893d29d3577b476e4a8f341b6d21f5e0c2b4f2128725b"
+private_view_key = "2222222222222222222222222222222222222222222222222222222222222202"
+account_index = 0
+confirmations = 10
+lookback_blocks = 60
+
+# ---------- Optional EPay Compatibility Layer ----------
+
+[epay]
+enabled = false
+pid = "1001"
+key = "dev-replace-via-RIVO_EPAY_KEY" # >= 16 chars; prefer RIVO_EPAY_KEY env var
+fiat_currency = "USD"
+public_base_url = "https://pay.your-domain.com"
+use_checkout_session = true
+
+[epay.default_channel]
+chain = "tron"
+asset = "USDT"
+
+# ---------- Optional Isolated Payout / Refund Intent Queue (Disabled by Default) ----------
+
+[payouts]
+enabled = false
+signer_key = "dev-replace-via-RIVO_SIGNER_KEY" # >= 16 chars; prefer RIVO_SIGNER_KEY env var
+lease_ttl_secs = 120
+max_attempts = 5
+
+[payouts.policy]
+allowed_chains = ["eth", "base", "bsc", "arbitrum", "polygon", "tron", "sol"]
+allowed_kinds = ["refund", "withdrawal", "sweep"]
+require_allowlist = true
+destination_allowlist = []
+
+[payouts.policy.max_single_amount]
+USDT = "500"
+USDC = "500"
+ETH = "0.25"
+TRX = "2000"
+SOL = "5"
+
+[payouts.policy.max_daily_amount]
+USDT = "2000"
+USDC = "2000"
+ETH = "1.0"
+TRX = "10000"
+SOL = "20"
+
+[payouts.policy.auto_approve_max_amount]
+USDT = "0"
+USDC = "0"

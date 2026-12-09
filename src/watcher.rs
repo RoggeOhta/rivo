@@ -1,0 +1,142 @@
+use crate::alerts::AlertService;
+use crate::chains::ChainRegistry;
+use crate::config::{AppConfig, WatcherConfig};
+use crate::domain::{Chain, Invoice};
+use crate::security::jittered_duration;
+use crate::storage::Storage;
+use chrono::Utc;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Notify, broadcast};
+use tracing::{debug, info, warn};
+
+#[derive(Debug, Clone)]
+pub struct InvoiceBroadcast {
+    pub invoice: Invoice,
+}
+
+pub struct WatcherContext {
+    pub cfg: AppConfig,
+    pub storage: Storage,
+    pub chains: ChainRegistry,
+    pub alerts: AlertService,
+    pub tx_events: broadcast::Sender<InvoiceBroadcast>,
+    pub wakeup: Arc<Notify>,
+    pub webhook_wakeup: Arc<Notify>,
+}
+
+pub async fn run_watcher_loop(ctx: Arc<WatcherContext>) {
+    let wcfg: &WatcherConfig = &ctx.cfg.watcher;
+    let active_interval = Duration::from_secs(wcfg.active_poll_secs.max(2));
+    let mut last_grace_check = 0i64;
+
+    info!(
+        network = %ctx.cfg.server.network,
+        active_poll_secs = wcfg.active_poll_secs,
+        grace_poll_secs = wcfg.grace_poll_secs,
+        "invoice watcher started (active-invoice driven)"
+    );
+
+    loop {
+        let now = Utc::now().timestamp();
+        let watchable = match ctx
+            .storage
+            .list_watchable_invoices(ctx.cfg.server.network, now)
+            .await
+        {
+            Ok(list) => list,
+            Err(e) => {
+                warn!(error = %e, "failed to load watchable invoices");
+                tokio::time::sleep(jittered_duration(active_interval, 25)).await;
+                continue;
+            }
+        };
+
+        if watchable.is_empty() {
+            debug!("no active invoices; watcher sleeping until new invoice arrives");
+            tokio::select! {
+                _ = ctx.wakeup.notified() => {}
+                _ = tokio::time::sleep(jittered_duration(Duration::from_secs(60), 25)) => {}
+            }
+            continue;
+        }
+
+        let grace_threshold =
+            jittered_duration(Duration::from_secs(wcfg.grace_poll_secs.max(10)), 20).as_secs()
+                as i64;
+        let include_grace = now - last_grace_check >= grace_threshold;
+        if include_grace {
+            last_grace_check = now;
+        }
+
+        let mut by_chain: HashMap<Chain, Vec<Invoice>> = HashMap::new();
+        for inv in watchable {
+            if inv.status.is_active() || include_grace {
+                by_chain.entry(inv.chain).or_default().push(inv);
+            }
+        }
+
+        if !by_chain.is_empty() {
+            let mut handles = Vec::new();
+            for (chain, invs) in by_chain {
+                let Some(adapter) = ctx.chains.get(chain) else {
+                    continue;
+                };
+                let ctx_clone = ctx.clone();
+                handles.push(tokio::spawn(async move {
+                    let (observations, scan_ok) = match adapter.check_invoices(&invs).await {
+                        Ok(map) => (map, true),
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            warn!(chain = %chain, error = %err_str, "chain poll failed; keeping existing state");
+                            ctx_clone.alerts.notify_chain_unhealthy(chain, &err_str);
+                            (HashMap::new(), false)
+                        }
+                    };
+                    let check_now = Utc::now().timestamp();
+                    for inv in invs {
+                        let transfers = observations.get(&inv.id).map(Vec::as_slice).unwrap_or(&[]);
+                        match ctx_clone
+                            .storage
+                            .apply_observations_and_transition(
+                                &inv,
+                                transfers,
+                                scan_ok,
+                                check_now,
+                                ctx_clone.cfg.server.tolerance_bps,
+                            )
+                            .await
+                        {
+                            Ok((updated, event)) => {
+                                let changed = updated.status != inv.status
+                                    || updated.received_atomic != inv.received_atomic
+                                    || updated.current_confirmations != inv.current_confirmations;
+                                if let Some(ev) = event {
+                                    ctx_clone.alerts.notify_invoice_event(&updated, ev);
+                                    ctx_clone.webhook_wakeup.notify_one();
+                                }
+                                if changed {
+                                    let _ = ctx_clone
+                                        .tx_events
+                                        .send(InvoiceBroadcast { invoice: updated });
+                                }
+                            }
+                            Err(e) => {
+                                warn!(invoice_id = %inv.id, error = %e, "failed to apply invoice state transition");
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        }
+
+        tokio::select! {
+            _ = ctx.wakeup.notified() => {}
+            _ = tokio::time::sleep(jittered_duration(active_interval, 25)) => {}
+        }
+    }
+}

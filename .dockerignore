@@ -1,0 +1,11 @@
+.git
+.gitignore
+target
+data
+*.db
+*.db-shm
+*.db-wal
+config.local.toml
+config.mainnet.toml
+.env
+.DS_Store

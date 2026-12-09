@@ -1,0 +1,74 @@
+[package]
+name = "rivo"
+version = "0.1.0"
+edition = "2024"
+description = "Blazingly fast, tiny-footprint multi-chain (ETH, TRON, SOL, XMR) watch-only crypto payment gateway"
+license = "MIT"
+repository = "https://github.com/RoggeOhta/rivo"
+homepage = "https://github.com/RoggeOhta/rivo"
+readme = "README.md"
+keywords = ["crypto", "payment-gateway", "watch-only", "ethereum", "monero"]
+categories = ["cryptography::cryptocurrencies", "web-programming::http-server"]
+
+[lib]
+name = "rivo"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rivo"
+path = "src/main.rs"
+
+[[bench]]
+name = "core_bench"
+harness = false
+
+[[bench]]
+name = "storage_bench"
+harness = false
+
+[[bench]]
+name = "http_bench"
+harness = false
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+bip32 = { version = "0.5", default-features = false, features = ["secp256k1", "std"] }
+bip39 = { version = "2", features = ["rand"] }
+bs58 = { version = "0.5", features = ["check"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+curve25519-dalek = "4"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+k256 = { version = "0.13", features = ["ecdsa"] }
+md-5 = "0.10"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rust_decimal = { version = "1", features = ["serde-with-str"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+thiserror = "2"
+tiny-keccak = { version = "2", features = ["keccak"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

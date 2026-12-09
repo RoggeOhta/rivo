@@ -1,0 +1,53 @@
+# Rivo Isolated Signer Worker Configuration (Example)
+#
+# SECURITY MODEL:
+#   - Run `rivo signer --config config.signer.example.toml` ONLY on a private/internal host (never exposed to public internet).
+#   - The public `rivo serve` gateway stays 100% Watch-Only (zero private keys).
+#   - Inject hot-wallet private keys strictly via environment variables (never commit private keys to TOML):
+#       RIVO_SIGNER_KEY="dev-signer-key-isolated"
+#       RIVO_SIGNER_EVM_KEY="0x..."
+#       RIVO_SIGNER_TRON_KEY="0x..."
+#       RIVO_SIGNER_SOL_KEY="<base58 or hex or JSON byte array>"
+
+gateway_url = "http://127.0.0.1:8080"
+network = "testnet" # Must match the gateway's [server].network
+signer_key = "dev-signer-key-isolated" # Override with RIVO_SIGNER_KEY in production (>= 16 chars on mainnet)
+worker_id = "signer-testnet-1"
+poll_interval_secs = 5
+confirm_poll_secs = 10
+lease_ttl_secs = 120
+dry_run = true # Set false (or omit --dry-run) to actually broadcast transactions
+spend_log_path = "data/signer-spend.jsonl" # Optional local JSONL ledger so 24h signer caps persist across restarts
+# http_user_agent = "Mozilla/5.0 (compatible)" # Neutral outbound User-Agent (env override: RIVO_HTTP_USER_AGENT)
+
+# Defense-in-Depth local policy enforced independently inside the signer process
+# (Even if the public watch-only gateway is compromised, the signer refuses any payout violating these rules)
+[policy]
+allowed_chains = ["eth", "base", "bsc", "arbitrum", "polygon", "tron", "sol"]
+allowed_kinds = ["refund", "withdrawal", "sweep"]
+require_allowlist = false # Set true in production when sweeping or paying fixed settlement wallets
+destination_allowlist = []
+
+[policy.max_single_amount]
+USDT = "500"
+USDC = "500"
+ETH = "0.25"
+TRX = "2000"
+SOL = "5"
+
+[policy.max_daily_amount]
+USDT = "2000"
+USDC = "2000"
+ETH = "1.0"
+TRX = "10000"
+SOL = "20"
+
+[rpc]
+eth = ["https://ethereum-sepolia-rpc.publicnode.com"]
+base = ["https://sepolia.base.org"]
+bsc = ["https://data-seed-prebsc-1-s1.bnbchain.org:8545"]
+arbitrum = ["https://sepolia-rollup.arbitrum.io/rpc"]
+polygon = ["https://rpc-amoy.polygon.technology"]
+tron = ["https://nile.trongrid.io"]
+tron_api_key = ""
+sol = ["https://api.devnet.solana.com"]

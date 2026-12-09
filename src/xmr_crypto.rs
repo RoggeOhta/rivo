@@ -1,0 +1,499 @@
+use crate::domain::{DomainError, Network};
+use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+use curve25519_dalek::scalar::Scalar;
+use std::collections::HashMap;
+use tiny_keccak::{Hasher, Keccak};
+
+const MONERO_B58_ALPHABET: &[u8; 58] =
+    b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const ENCODED_BLOCK_SIZES: [usize; 9] = [0, 2, 3, 5, 6, 7, 9, 10, 11];
+
+/// Canonical Monero RingCT Pedersen Commitment generator H (rct::H)
+const MONERO_H_BYTES: [u8; 32] = [
+    0x8b, 0x65, 0x59, 0x70, 0x15, 0x37, 0x99, 0xaf, 0x2a, 0xea, 0xdc, 0x9f, 0xf1, 0xad, 0xd0, 0xea,
+    0x6c, 0x72, 0x51, 0xd5, 0x41, 0x54, 0xcf, 0xa9, 0x2c, 0x17, 0x3a, 0x0d, 0xd3, 0x9c, 0x1f, 0x94,
+];
+
+#[derive(Clone)]
+pub struct XmrViewKeys {
+    pub public_spend: EdwardsPoint,
+    pub private_view: Scalar,
+    pub private_view_bytes: [u8; 32],
+}
+
+impl XmrViewKeys {
+    pub fn from_hex(public_spend_hex: &str, private_view_hex: &str) -> Result<Self, DomainError> {
+        let spend_bytes = decode_hex32(public_spend_hex, "public_spend_key")?;
+        let view_bytes = decode_hex32(private_view_hex, "private_view_key")?;
+
+        let public_spend = CompressedEdwardsY(spend_bytes)
+            .decompress()
+            .ok_or_else(|| {
+                DomainError::InvalidInput("invalid XMR public_spend_key point".into())
+            })?;
+        let private_view = Scalar::from_bytes_mod_order(view_bytes);
+
+        Ok(Self {
+            public_spend,
+            private_view,
+            private_view_bytes: private_view.to_bytes(),
+        })
+    }
+
+    /// Offline derivation of a standard Monero subaddress (major, minor); returns (95-char Base58 address, 32-byte hex of subaddress public spend key D)
+    pub fn derive_subaddress(
+        &self,
+        network: Network,
+        major: u32,
+        minor: u32,
+    ) -> Result<(String, String), DomainError> {
+        let (spend_pt, view_pt, net_byte) = if major == 0 && minor == 0 {
+            let v = EdwardsPoint::mul_base(&self.private_view);
+            let prefix = match network {
+                Network::Mainnet => 18u8, // '4'
+                Network::Testnet => 24u8, // Stagenet '5'
+            };
+            (self.public_spend, v, prefix)
+        } else {
+            let m = subaddress_secret_scalar(&self.private_view_bytes, major, minor);
+            let d = self.public_spend + EdwardsPoint::mul_base(&m);
+            let c = d * self.private_view;
+            let prefix = match network {
+                Network::Mainnet => 42u8, // '8'
+                Network::Testnet => 36u8, // Stagenet '7'
+            };
+            (d, c, prefix)
+        };
+
+        let spend_bytes = spend_pt.compress().to_bytes();
+        let view_bytes = view_pt.compress().to_bytes();
+
+        let mut raw = [0u8; 69];
+        raw[0] = net_byte;
+        raw[1..33].copy_from_slice(&spend_bytes);
+        raw[33..65].copy_from_slice(&view_bytes);
+        let checksum = keccak256(&raw[..65]);
+        raw[65..69].copy_from_slice(&checksum[..4]);
+
+        Ok((monero_base58_encode(&raw), hex::encode(spend_bytes)))
+    }
+}
+
+pub struct ParsedOutput<'a> {
+    pub index: usize,
+    pub target_key: [u8; 32],
+    pub view_tag: Option<u8>,
+    pub plain_amount: u64,
+    pub encrypted_amount8: Option<[u8; 8]>,
+    pub commitment: Option<[u8; 32]>,
+    pub rct_type: u8,
+    pub _marker: std::marker::PhantomData<&'a ()>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedXmrOutput {
+    pub invoice_id: String,
+    pub output_index: i64,
+    pub amount_piconero: u64,
+}
+
+/// Parse Monero `tx_extra` to extract the primary tx public key R (tag 0x01) and additional public keys (tag 0x04)
+pub fn parse_tx_extra_pubkeys(extra: &[u8]) -> (Option<[u8; 32]>, Vec<[u8; 32]>) {
+    let mut primary: Option<[u8; 32]> = None;
+    let mut additional: Vec<[u8; 32]> = Vec::new();
+    let mut i = 0;
+
+    while i < extra.len() {
+        let tag = extra[i];
+        i += 1;
+        match tag {
+            // Padding
+            0x00 => {
+                while i < extra.len() && extra[i] == 0x00 {
+                    i += 1;
+                }
+            }
+            // TX_EXTRA_TAG_PUBKEY (32 bytes)
+            0x01 => {
+                if i + 32 > extra.len() {
+                    break;
+                }
+                if primary.is_none() {
+                    let mut pk = [0u8; 32];
+                    pk.copy_from_slice(&extra[i..i + 32]);
+                    primary = Some(pk);
+                }
+                i += 32;
+            }
+            // TX_EXTRA_NONCE / TX_EXTRA_MERGE_MINING_TAG / TX_EXTRA_MYSTERIOUS_MINERGATE_TAG (varint len + bytes)
+            0x02 | 0x03 | 0xde => {
+                let Some((len, next)) = read_varint(extra, i) else {
+                    break;
+                };
+                i = next.saturating_add(len as usize);
+            }
+            // TX_EXTRA_TAG_ADDITIONAL_PUBKEYS (varint count + count * 32 bytes)
+            0x04 => {
+                let Some((count, mut next)) = read_varint(extra, i) else {
+                    break;
+                };
+                if count > 4096 {
+                    break;
+                }
+                for _ in 0..count {
+                    if next + 32 > extra.len() {
+                        next = extra.len();
+                        break;
+                    }
+                    let mut pk = [0u8; 32];
+                    pk.copy_from_slice(&extra[next..next + 32]);
+                    additional.push(pk);
+                    next += 32;
+                }
+                i = next;
+            }
+            _ => break,
+        }
+    }
+
+    (primary, additional)
+}
+
+/// Scan all outputs of a Monero transaction using the merchant Private View Key (with HF15 View Tag pruning, RingCT amount decryption, and Pedersen commitment verification)
+pub fn scan_tx_outputs(
+    keys: &XmrViewKeys,
+    extra: &[u8],
+    outputs: &[ParsedOutput<'_>],
+    watched_spend_keys: &HashMap<[u8; 32], String>,
+) -> Vec<MatchedXmrOutput> {
+    if watched_spend_keys.is_empty() || outputs.is_empty() {
+        return Vec::new();
+    }
+
+    let (primary_r, additional_rs) = parse_tx_extra_pubkeys(extra);
+    let primary_derivation = primary_r.and_then(|r| compute_derivation(&r, &keys.private_view));
+    let use_additional = additional_rs.len() == outputs.len();
+
+    let h_point = CompressedEdwardsY(MONERO_H_BYTES)
+        .decompress()
+        .expect("canonical Monero H point is valid");
+
+    let mut matches = Vec::new();
+
+    for out in outputs {
+        let mut candidate_derivations = Vec::with_capacity(2);
+        if let Some(d) = primary_derivation {
+            candidate_derivations.push(d);
+        }
+        if use_additional
+            && let Some(d) = compute_derivation(&additional_rs[out.index], &keys.private_view)
+        {
+            candidate_derivations.push(d);
+        }
+
+        let mut idx_varint = Vec::with_capacity(10);
+        encode_varint(out.index as u64, &mut idx_varint);
+
+        for derivation in candidate_derivations {
+            // HF15 1-byte View Tag fast filter (skips ~99.6% of unrelated outputs)
+            if let Some(expected_tag) = out.view_tag {
+                let tag = compute_view_tag(&derivation, &idx_varint);
+                if tag != expected_tag {
+                    continue;
+                }
+            }
+
+            let f = derivation_to_scalar(&derivation, &idx_varint);
+            let Some(p_point) = CompressedEdwardsY(out.target_key).decompress() else {
+                continue;
+            };
+            let d_candidate = (p_point - EdwardsPoint::mul_base(&f)).compress().to_bytes();
+
+            let Some(invoice_id) = watched_spend_keys.get(&d_candidate) else {
+                continue;
+            };
+
+            let amount = if out.plain_amount > 0 {
+                out.plain_amount
+            } else if matches!(out.rct_type, 4..=6) {
+                let (Some(enc8), Some(out_pk)) = (out.encrypted_amount8, out.commitment) else {
+                    continue;
+                };
+                let dec_amount = decrypt_rct_v2_amount(&f, &enc8);
+                // Strictly verify the Pedersen commitment to prevent forged encrypted amounts
+                let mask = commitment_mask_scalar(&f);
+                let expected_c = (EdwardsPoint::mul_base(&mask)
+                    + h_point * Scalar::from(dec_amount))
+                .compress()
+                .to_bytes();
+                if expected_c != out_pk {
+                    continue;
+                }
+                dec_amount
+            } else {
+                continue;
+            };
+
+            if amount > 0 {
+                matches.push(MatchedXmrOutput {
+                    invoice_id: invoice_id.clone(),
+                    output_index: out.index as i64,
+                    amount_piconero: amount,
+                });
+                break;
+            }
+        }
+    }
+
+    matches
+}
+
+pub fn decode_hex32(hex_str: &str, label: &str) -> Result<[u8; 32], DomainError> {
+    let bytes = hex::decode(hex_str.trim())
+        .map_err(|e| DomainError::InvalidInput(format!("invalid hex for {label}: {e}")))?;
+    bytes
+        .try_into()
+        .map_err(|_| DomainError::InvalidInput(format!("{label} must be 32 bytes (64 hex chars)")))
+}
+
+fn compute_derivation(tx_pubkey: &[u8; 32], private_view: &Scalar) -> Option<[u8; 32]> {
+    let r_pt = CompressedEdwardsY(*tx_pubkey).decompress()?;
+    Some(
+        (r_pt * private_view)
+            .mul_by_cofactor()
+            .compress()
+            .to_bytes(),
+    )
+}
+
+fn subaddress_secret_scalar(view_key_bytes: &[u8; 32], major: u32, minor: u32) -> Scalar {
+    let mut buf = [0u8; 8 + 32 + 4 + 4];
+    buf[0..8].copy_from_slice(b"SubAddr\0");
+    buf[8..40].copy_from_slice(view_key_bytes);
+    buf[40..44].copy_from_slice(&major.to_le_bytes());
+    buf[44..48].copy_from_slice(&minor.to_le_bytes());
+    Scalar::from_bytes_mod_order(keccak256(&buf))
+}
+
+fn compute_view_tag(derivation: &[u8; 32], idx_varint: &[u8]) -> u8 {
+    let mut hasher = Keccak::v256();
+    hasher.update(b"view_tag");
+    hasher.update(derivation);
+    hasher.update(idx_varint);
+    let mut out = [0u8; 32];
+    hasher.finalize(&mut out);
+    out[0]
+}
+
+fn derivation_to_scalar(derivation: &[u8; 32], idx_varint: &[u8]) -> Scalar {
+    let mut hasher = Keccak::v256();
+    hasher.update(derivation);
+    hasher.update(idx_varint);
+    let mut out = [0u8; 32];
+    hasher.finalize(&mut out);
+    Scalar::from_bytes_mod_order(out)
+}
+
+fn decrypt_rct_v2_amount(f: &Scalar, encrypted_le: &[u8; 8]) -> u64 {
+    let mut hasher = Keccak::v256();
+    hasher.update(b"amount");
+    hasher.update(&f.to_bytes());
+    let mut hash = [0u8; 32];
+    hasher.finalize(&mut hash);
+
+    let mut plain = [0u8; 8];
+    for i in 0..8 {
+        plain[i] = encrypted_le[i] ^ hash[i];
+    }
+    u64::from_le_bytes(plain)
+}
+
+fn commitment_mask_scalar(f: &Scalar) -> Scalar {
+    let mut hasher = Keccak::v256();
+    hasher.update(b"commitment_mask");
+    hasher.update(&f.to_bytes());
+    let mut hash = [0u8; 32];
+    hasher.finalize(&mut hash);
+    Scalar::from_bytes_mod_order(hash)
+}
+
+fn keccak256(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Keccak::v256();
+    let mut out = [0u8; 32];
+    hasher.update(data);
+    hasher.finalize(&mut out);
+    out
+}
+
+fn encode_varint(mut n: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (n & 0x7f) as u8;
+        n >>= 7;
+        if n != 0 {
+            byte |= 0x80;
+            out.push(byte);
+        } else {
+            out.push(byte);
+            break;
+        }
+    }
+}
+
+fn read_varint(data: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while pos < data.len() && shift < 64 {
+        let b = data[pos];
+        pos += 1;
+        val |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some((val, pos));
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// Monero chunked Base58 encoding (8-byte blocks -> 11 chars; trailing remainder padded per ENCODED_BLOCK_SIZES)
+fn monero_base58_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() / 8) * 11 + 11);
+    for chunk in data.chunks(8) {
+        let target_len = ENCODED_BLOCK_SIZES[chunk.len()];
+        let mut num = 0u64;
+        for &b in chunk {
+            num = (num << 8) | u64::from(b);
+        }
+        let mut block = vec![b'1'; target_len];
+        let mut idx = target_len;
+        while num > 0 && idx > 0 {
+            idx -= 1;
+            block[idx] = MONERO_B58_ALPHABET[(num % 58) as usize];
+            num /= 58;
+        }
+        out.push_str(std::str::from_utf8(&block).expect("ASCII Base58"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_official_monero_general_fund_primary_vector() {
+        // Official Monero General Fund primary address and public Private View Key (getmonero.org)
+        const OFFICIAL_PRIMARY: &str = "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXft3XjrpDtQGv7SqSsaBYBb98uNbr2VBBEt7f2wfn3RVGQBEP3A";
+        const OFFICIAL_PUB_SPEND_HEX: &str =
+            "42f18fc61586554095b0799b5c4b6f00cdeb26a93b20540d366932c6001617b7";
+        const OFFICIAL_PRIV_VIEW_HEX: &str =
+            "f359631075708155cc3d92a32b75a7d02a5dcf27756707b47a2b31b21c389501";
+
+        let keys = XmrViewKeys::from_hex(OFFICIAL_PUB_SPEND_HEX, OFFICIAL_PRIV_VIEW_HEX).unwrap();
+        let (primary, _) = keys.derive_subaddress(Network::Mainnet, 0, 0).unwrap();
+        let (sub01, _) = keys.derive_subaddress(Network::Mainnet, 0, 1).unwrap();
+
+        assert_eq!(primary, OFFICIAL_PRIMARY);
+        assert_eq!(sub01.len(), 95);
+        assert!(sub01.starts_with('8'));
+    }
+
+    #[test]
+    fn derives_subaddress_and_scans_ringct_v2_tx_with_view_tag_and_commitment() {
+        // Construct a test wallet (spend_secret, view_secret)
+        let spend_sec = Scalar::from_bytes_mod_order([0x11u8; 32]);
+        let view_sec = Scalar::from_bytes_mod_order([0x22u8; 32]);
+        let pub_spend = EdwardsPoint::mul_base(&spend_sec).compress().to_bytes();
+
+        let keys =
+            XmrViewKeys::from_hex(&hex::encode(pub_spend), &hex::encode(view_sec.to_bytes()))
+                .unwrap();
+
+        let (stage_addr, spend_d_hex) = keys.derive_subaddress(Network::Testnet, 0, 7).unwrap();
+        let (main_addr, _) = keys.derive_subaddress(Network::Mainnet, 0, 7).unwrap();
+        assert_eq!(stage_addr.len(), 95);
+        assert!(
+            stage_addr.starts_with('7'),
+            "stagenet subaddr starts with 7: {stage_addr}"
+        );
+        assert_eq!(main_addr.len(), 95);
+        assert!(
+            main_addr.starts_with('8'),
+            "mainnet subaddr starts with 8: {main_addr}"
+        );
+
+        // Simulate a sender building a real RingCT v2 + HF15 View Tag tx to subaddress (0, 7)
+        let m = subaddress_secret_scalar(&keys.private_view_bytes, 0, 7);
+        let d_pt = keys.public_spend + EdwardsPoint::mul_base(&m);
+        let c_pt = d_pt * keys.private_view;
+
+        let r_sender = Scalar::from_bytes_mod_order([0x33u8; 32]);
+        let tx_pubkey_r = (d_pt * r_sender).compress().to_bytes(); // R = r * D
+        let sender_derivation = (c_pt * r_sender).mul_by_cofactor().compress().to_bytes(); // 8 * r * C == 8 * a * R
+
+        let out_idx = 1usize;
+        let mut idx_var = Vec::new();
+        encode_varint(out_idx as u64, &mut idx_var);
+
+        let vt = compute_view_tag(&sender_derivation, &idx_var);
+        let f = derivation_to_scalar(&sender_derivation, &idx_var);
+        let target_key = (EdwardsPoint::mul_base(&f) + d_pt).compress().to_bytes();
+
+        let expected_amount: u64 = 123_456_789_012; // 0.123456789012 XMR
+        let enc_amount = {
+            let mut h = Keccak::v256();
+            h.update(b"amount");
+            h.update(&f.to_bytes());
+            let mut digest = [0u8; 32];
+            h.finalize(&mut digest);
+            let mut enc = expected_amount.to_le_bytes();
+            for i in 0..8 {
+                enc[i] ^= digest[i];
+            }
+            enc
+        };
+
+        let h_pt = CompressedEdwardsY(MONERO_H_BYTES).decompress().unwrap();
+        let mask = commitment_mask_scalar(&f);
+        let out_pk = (EdwardsPoint::mul_base(&mask) + h_pt * Scalar::from(expected_amount))
+            .compress()
+            .to_bytes();
+
+        let mut extra = vec![0x01u8];
+        extra.extend_from_slice(&tx_pubkey_r);
+
+        let mut watched = HashMap::new();
+        let d_bytes = decode_hex32(&spend_d_hex, "d").unwrap();
+        watched.insert(d_bytes, "inv_xmr_test".to_string());
+
+        let outputs = vec![ParsedOutput {
+            index: out_idx,
+            target_key,
+            view_tag: Some(vt),
+            plain_amount: 0,
+            encrypted_amount8: Some(enc_amount),
+            commitment: Some(out_pk),
+            rct_type: 6,
+            _marker: std::marker::PhantomData,
+        }];
+
+        let hits = scan_tx_outputs(&keys, &extra, &outputs, &watched);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].invoice_id, "inv_xmr_test");
+        assert_eq!(hits[0].amount_piconero, expected_amount);
+
+        // A tampered commitment must be rejected (prevents forged-amount attacks)
+        let mut tampered_pk = out_pk;
+        tampered_pk[0] ^= 0xff;
+        let bad_outputs = vec![ParsedOutput {
+            index: out_idx,
+            target_key,
+            view_tag: Some(vt),
+            plain_amount: 0,
+            encrypted_amount8: Some(enc_amount),
+            commitment: Some(tampered_pk),
+            rct_type: 6,
+            _marker: std::marker::PhantomData,
+        }];
+        assert!(scan_tx_outputs(&keys, &extra, &bad_outputs, &watched).is_empty());
+    }
+}
