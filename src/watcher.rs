@@ -8,7 +8,7 @@ use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone)]
@@ -26,7 +26,7 @@ pub struct WatcherContext {
     pub webhook_wakeup: Arc<Notify>,
 }
 
-pub async fn run_watcher_loop(ctx: Arc<WatcherContext>) {
+pub async fn run_watcher_loop(ctx: Arc<WatcherContext>, mut shutdown: watch::Receiver<bool>) {
     let wcfg: &WatcherConfig = &ctx.cfg.watcher;
     let active_interval = Duration::from_secs(wcfg.active_poll_secs.max(2));
     let mut last_grace_check = 0i64;
@@ -39,6 +39,10 @@ pub async fn run_watcher_loop(ctx: Arc<WatcherContext>) {
     );
 
     loop {
+        if *shutdown.borrow() {
+            info!("invoice watcher shutting down cleanly");
+            break;
+        }
         let now = Utc::now().timestamp();
         let watchable = match ctx
             .storage
@@ -48,7 +52,10 @@ pub async fn run_watcher_loop(ctx: Arc<WatcherContext>) {
             Ok(list) => list,
             Err(e) => {
                 warn!(error = %e, "failed to load watchable invoices");
-                tokio::time::sleep(jittered_duration(active_interval, 25)).await;
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(jittered_duration(active_interval, 25)) => {}
+                }
                 continue;
             }
         };
@@ -56,6 +63,7 @@ pub async fn run_watcher_loop(ctx: Arc<WatcherContext>) {
         if watchable.is_empty() {
             debug!("no active invoices; watcher sleeping until new invoice arrives");
             tokio::select! {
+                _ = shutdown.changed() => break,
                 _ = ctx.wakeup.notified() => {}
                 _ = tokio::time::sleep(jittered_duration(Duration::from_secs(60), 25)) => {}
             }
@@ -135,6 +143,10 @@ pub async fn run_watcher_loop(ctx: Arc<WatcherContext>) {
         }
 
         tokio::select! {
+            _ = shutdown.changed() => {
+                info!("invoice watcher shutting down cleanly");
+                break;
+            }
             _ = ctx.wakeup.notified() => {}
             _ = tokio::time::sleep(jittered_duration(active_interval, 25)) => {}
         }

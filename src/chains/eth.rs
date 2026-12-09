@@ -10,11 +10,13 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use tracing::warn;
 
 const ERC20_TRANSFER_TOPIC: &str =
     "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
-const MAX_ETH_LOG_CHUNK: u64 = 1_000;
+const DEFAULT_ETH_LOG_CHUNK: u64 = 1_000;
+const LOG_CHUNK_RECOVERY_SECS: i64 = 900;
 const MAX_ETH_TOPIC_BATCH: usize = 100;
 
 pub struct EvmAdapter {
@@ -22,16 +24,37 @@ pub struct EvmAdapter {
     network: Network,
     cfg: EvmChainConfig,
     http: Client,
+    configured_log_chunk: u64,
+    effective_log_chunk: AtomicU64,
+    last_chunk_shrink_ts: AtomicI64,
 }
 
 impl EvmAdapter {
     pub fn new(chain: Chain, network: Network, cfg: EvmChainConfig, http: Client) -> Self {
+        let initial_chunk = cfg.log_chunk_size.unwrap_or(DEFAULT_ETH_LOG_CHUNK).max(1);
         Self {
             chain,
             network,
             cfg,
             http,
+            configured_log_chunk: initial_chunk,
+            effective_log_chunk: AtomicU64::new(initial_chunk),
+            last_chunk_shrink_ts: AtomicI64::new(0),
         }
+    }
+
+    fn current_log_chunk(&self, now_ts: i64) -> u64 {
+        let eff = self.effective_log_chunk.load(Ordering::Relaxed).max(1);
+        if eff < self.configured_log_chunk {
+            let last_shrink = self.last_chunk_shrink_ts.load(Ordering::Relaxed);
+            if last_shrink > 0 && now_ts - last_shrink >= LOG_CHUNK_RECOVERY_SECS {
+                self.effective_log_chunk
+                    .store(self.configured_log_chunk, Ordering::Relaxed);
+                self.last_chunk_shrink_ts.store(0, Ordering::Relaxed);
+                return self.configured_log_chunk;
+            }
+        }
+        eff
     }
 
     fn default_block_timing(&self) -> (u64, u64) {
@@ -84,6 +107,52 @@ impl EvmAdapter {
             "{} rpc {method} failed across all endpoints: {last_err}",
             self.chain
         )))
+    }
+
+    async fn fetch_logs_adaptive(
+        &self,
+        contract: &str,
+        topic_batch: &[String],
+        from_block: u64,
+        to_block: u64,
+    ) -> Result<(Vec<EthLog>, u64), ChainError> {
+        let mut end = to_block;
+        loop {
+            let filter = json!([{
+                "fromBlock": format!("0x{from_block:x}"),
+                "toBlock": format!("0x{end:x}"),
+                "address": contract,
+                "topics": [ERC20_TRANSFER_TOPIC, Value::Null, topic_batch]
+            }]);
+            match self.rpc_call("eth_getLogs", filter).await {
+                Ok(raw_logs) => {
+                    let logs: Vec<EthLog> = serde_json::from_value(raw_logs)
+                        .map_err(|e| ChainError::Transient(format!("parse eth_getLogs: {e}")))?;
+                    return Ok((logs, end));
+                }
+                Err(e) => {
+                    let span = end.saturating_sub(from_block) + 1;
+                    let msg = e.to_string();
+                    if span > 1 && is_log_range_error(&msg) {
+                        let reduced = (span / 2).max(1);
+                        self.effective_log_chunk
+                            .fetch_min(reduced, Ordering::Relaxed);
+                        self.last_chunk_shrink_ts
+                            .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+                        warn!(
+                            chain = %self.chain,
+                            old_span = span,
+                            new_chunk = reduced,
+                            error = %msg,
+                            "evm eth_getLogs hit RPC range/size limit; adaptively shrinking log chunk size"
+                        );
+                        end = from_block + reduced - 1;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
     }
 
     async fn block_number(&self) -> Result<u64, ChainError> {
@@ -277,23 +346,18 @@ impl ChainAdapter for EvmAdapter {
             let (block_secs, max_lookback) = self.default_block_timing();
             let age_secs = now_ts.saturating_sub(oldest_created).max(0) as u64;
             let needed_blocks = ((age_secs / block_secs) + 20).clamp(64, max_lookback);
-            let mut chunk_start = tip.saturating_sub(needed_blocks);
+            let scan_start = tip.saturating_sub(needed_blocks);
             let mut block_ts_cache: HashMap<u64, i64> = HashMap::new();
 
-            while chunk_start <= tip {
-                let chunk_end = (chunk_start + MAX_ETH_LOG_CHUNK - 1).min(tip);
-                // Chunk topics_to into <= 100 addresses per call so large watch windows never trigger RPC "too many topics" errors
-                for topic_batch in topics_to.chunks(MAX_ETH_TOPIC_BATCH) {
-                    let filter = json!([{
-                        "fromBlock": format!("0x{chunk_start:x}"),
-                        "toBlock": format!("0x{chunk_end:x}"),
-                        "address": contract,
-                        "topics": [ERC20_TRANSFER_TOPIC, Value::Null, topic_batch]
-                    }]);
-
-                    let raw_logs = self.rpc_call("eth_getLogs", filter).await?;
-                    let logs: Vec<EthLog> = serde_json::from_value(raw_logs)
-                        .map_err(|e| ChainError::Transient(format!("parse eth_getLogs: {e}")))?;
+            // Chunk topics_to into <= 100 addresses per call; iterate blocks per batch so adaptive shrinking in one batch never re-scans another batch
+            for topic_batch in topics_to.chunks(MAX_ETH_TOPIC_BATCH) {
+                let mut chunk_start = scan_start;
+                while chunk_start <= tip {
+                    let chunk_size = self.current_log_chunk(now_ts);
+                    let planned_end = (chunk_start + chunk_size - 1).min(tip);
+                    let (logs, used_end) = self
+                        .fetch_logs_adaptive(&contract, topic_batch, chunk_start, planned_end)
+                        .await?;
 
                     for log in logs {
                         if log.removed || log.topics.len() < 3 {
@@ -343,12 +407,12 @@ impl ChainAdapter for EvmAdapter {
                                 });
                         }
                     }
-                }
 
-                if chunk_end == tip {
-                    break;
+                    if used_end >= tip {
+                        break;
+                    }
+                    chunk_start = used_end + 1;
                 }
-                chunk_start = chunk_end + 1;
             }
         }
 
@@ -540,6 +604,31 @@ impl ChainAdapter for EvmAdapter {
     }
 }
 
+fn is_log_range_error(msg: &str) -> bool {
+    let lc = msg.to_ascii_lowercase();
+    // Never shrink chunk size on rate-limit / quota / HTTP 429 errors (shrinking would multiply RPC calls)
+    if lc.contains("rate limit")
+        || lc.contains("too many requests")
+        || lc.contains("429")
+        || lc.contains("quota")
+        || lc.contains("compute units")
+    {
+        return false;
+    }
+    lc.contains("block range")
+        || lc.contains("log response size")
+        || lc.contains("query returned more than")
+        || lc.contains("more than 10000")
+        || lc.contains("max range")
+        || lc.contains("range is too")
+        || lc.contains("too many results")
+        || lc.contains("response size exceeded")
+        || lc.contains("exceed maximum block")
+        || lc.contains("exceeds max")
+        || lc.contains("block distance")
+        || lc.contains("limit exceeded")
+}
+
 fn parse_hex_u64(s: &str) -> Result<u64, ChainError> {
     let trimmed = s.strip_prefix("0x").unwrap_or(s);
     u64::from_str_radix(trimmed, 16)
@@ -553,4 +642,109 @@ fn parse_hex_u128(s: &str) -> Result<u128, ChainError> {
     }
     u128::from_str_radix(trimmed, 16)
         .map_err(|e| ChainError::Transient(format!("invalid hex u128 '{s}': {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_range_error_classifier_matches_range_limits_and_skips_rate_limits() {
+        assert!(is_log_range_error(
+            "rpc error -32005: query returned more than 10000 results"
+        ));
+        assert!(is_log_range_error(
+            "rpc error -32602: exceed maximum block range: 500"
+        ));
+        assert!(is_log_range_error("rpc error -32005: limit exceeded"));
+        assert!(!is_log_range_error("429 Too Many Requests"));
+        assert!(!is_log_range_error("rpc error -32005: rate limit exceeded"));
+        assert!(!is_log_range_error(
+            "compute units per second capacity exceeded"
+        ));
+    }
+
+    #[tokio::test]
+    async fn evm_adaptive_log_chunk_shrinks_on_range_limit_and_recovers() {
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new().route(
+            "/",
+            post(|Json(body): Json<Value>| async move {
+                let from = parse_hex_u64(
+                    body.pointer("/params/0/fromBlock")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0x0"),
+                )
+                .unwrap();
+                let to = parse_hex_u64(
+                    body.pointer("/params/0/toBlock")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0x0"),
+                )
+                .unwrap();
+                let span = to.saturating_sub(from) + 1;
+                if span > 10 {
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": { "code": -32602, "message": "exceed maximum block range: 10" }
+                    }))
+                } else {
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": [{
+                            "transactionHash": "0xabc",
+                            "logIndex": "0x0",
+                            "blockNumber": format!("0x{from:x}"),
+                            "blockHash": "0xdef",
+                            "topics": [ERC20_TRANSFER_TOPIC, "0x0", "0x0"],
+                            "data": "0x0f4240",
+                            "removed": false
+                        }]
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = EvmAdapter::new(
+            Chain::Eth,
+            Network::Mainnet,
+            EvmChainConfig {
+                enabled: true,
+                rpc_urls: vec![format!("http://{addr}")],
+                confirmations: 12,
+                xpub: String::new(),
+                log_chunk_size: Some(40),
+                ..Default::default()
+            },
+            Client::new(),
+        );
+
+        let (logs, used_end) = adapter
+            .fetch_logs_adaptive("0xdac17f958d2ee523a2206206994597c13d831ec7", &[], 100, 139)
+            .await
+            .unwrap();
+        assert_eq!(logs.len(), 1);
+        assert!(used_end <= 109);
+        assert!(adapter.effective_log_chunk.load(Ordering::Relaxed) <= 10);
+
+        // After the cooldown window elapses, current_log_chunk automatically recovers back to configured_log_chunk
+        let shrink_ts = adapter.last_chunk_shrink_ts.load(Ordering::Relaxed);
+        assert!(shrink_ts > 0);
+        assert!(adapter.current_log_chunk(shrink_ts + 60) <= 10);
+        assert_eq!(
+            adapter.current_log_chunk(shrink_ts + LOG_CHUNK_RECOVERY_SECS + 1),
+            40
+        );
+
+        server.abort();
+    }
 }

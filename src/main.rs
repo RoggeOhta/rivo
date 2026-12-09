@@ -18,8 +18,8 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify, broadcast};
-use tracing::info;
+use tokio::sync::{Mutex, Notify, broadcast, watch};
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -37,8 +37,16 @@ struct Cli {
 enum Commands {
     /// Start the HTTP/SSE payment gateway, on-chain watcher, and webhook dispatcher
     Serve {
-        #[arg(short, long, default_value = "config.testnet.toml")]
-        config: PathBuf,
+        /// Path to TOML config file (falls back to RIVO_CONFIG env var, then config.testnet.toml)
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Probe a running Rivo HTTP gateway's `/v1/health` endpoint (exit 0 when healthy; ideal for Docker HEALTHCHECK)
+    Healthcheck {
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1/health")]
+        url: String,
+        #[arg(long, default_value_t = 3)]
+        timeout_secs: u64,
     },
     /// Offline batch generator for Solana SLIP-0010 (m/44'/501'/i'/0') watch-only public-key pool JSON (zero private keys on server)
     KeygenSolPool {
@@ -140,7 +148,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cli = Cli::parse();
     match cli.command {
-        Commands::Serve { config } => run_server(config).await?,
+        Commands::Serve { config } => {
+            let resolved = resolve_config_path(config);
+            run_server(resolved).await?;
+        }
+        Commands::Healthcheck { url, timeout_secs } => {
+            run_healthcheck(&url, timeout_secs).await?;
+        }
         Commands::KeygenSolPool {
             mnemonic,
             start,
@@ -249,8 +263,9 @@ async fn run_server(config_path: PathBuf) -> Result<(), Box<dyn std::error::Erro
         webhook_wakeup: webhook_wakeup.clone(),
     });
 
-    tokio::spawn(run_watcher_loop(watcher_ctx));
-    tokio::spawn(run_webhook_dispatcher(
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let watcher_handle = tokio::spawn(run_watcher_loop(watcher_ctx, shutdown_rx.clone()));
+    let webhook_handle = tokio::spawn(run_webhook_dispatcher(
         storage.clone(),
         webhook_http,
         cfg.server.all_webhook_secrets(),
@@ -259,6 +274,7 @@ async fn run_server(config_path: PathBuf) -> Result<(), Box<dyn std::error::Erro
         cfg.server.webhook_ssrf_policy(),
         alerts.clone(),
         webhook_wakeup.clone(),
+        shutdown_rx,
     ));
 
     let state = AppState {
@@ -287,14 +303,50 @@ async fn run_server(config_path: PathBuf) -> Result<(), Box<dyn std::error::Erro
         "rivo listening"
     );
 
+    let shutdown_tx_for_signal = shutdown_tx.clone();
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx_for_signal.send(true);
+    })
     .await?;
 
+    let _ = shutdown_tx.send(true);
+    if tokio::time::timeout(Duration::from_secs(10), async {
+        let _ = watcher_handle.await;
+        let _ = webhook_handle.await;
+    })
+    .await
+    .is_err()
+    {
+        warn!("timed out waiting for background watcher/webhook tasks to drain");
+    }
+
     info!("rivo shut down cleanly");
+    Ok(())
+}
+
+fn resolve_config_path(cli_config: Option<PathBuf>) -> PathBuf {
+    cli_config
+        .or_else(|| {
+            std::env::var_os("RIVO_CONFIG")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("config.testnet.toml"))
+}
+
+async fn run_healthcheck(url: &str, timeout_secs: u64) -> Result<(), Box<dyn std::error::Error>> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(timeout_secs.max(1)))
+        .build()?;
+    let resp = client.get(url).send().await?;
+    if !resp.status().is_success() {
+        return Err(format!("healthcheck failed: HTTP {}", resp.status()).into());
+    }
     Ok(())
 }
 

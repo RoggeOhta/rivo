@@ -58,7 +58,7 @@ grace_window_hours = 24
 [pricing]
 cache_ttl_secs = 30
 max_stale_secs = 300
-stablecoin_peg_usd = true
+stablecoin_peg_usd = true       # USD-primary: peg USDT/USDC 1:1 to USD; non-USD quotes derive via USD×FX fallback
 spread_bps = 50                 # +0.50% volatility buffer on non-stablecoin assets (adjust as needed)
 stablecoin_spread_bps = 0
 quote_fiat_currencies = ["USD", "EUR", "CNY"]
@@ -72,6 +72,7 @@ rpc_urls = [
   # Add a dedicated/paid RPC (Alchemy/Infura/QuickNode/self-hosted) for production reliability
 ]
 confirmations = 12
+# log_chunk_size = 1000         # Max block span per eth_getLogs call (auto-shrinks on RPC range limit errors)
 xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
 # Optional zero-sweep single-address unique-amount mode for small ERC-20 orders:
 # address_mode = "derived"
@@ -90,6 +91,7 @@ decimals = 6
 enabled = false
 rpc_urls = ["https://mainnet.base.org"]
 confirmations = 12
+# log_chunk_size = 1000         # Max block span per eth_getLogs call (auto-shrinks on RPC range limit errors)
 xpub = "xpub6BosfCnifzxcFwrSzQiqu2DBVTshkCXacvNsWGYJVVhhawA7d4R5WSWGFNbi8Aw6ZRc1brxMyWMzG3DSSSSoekkudhUd9yLb6qx39T9nMdj"
 [[chains.base.tokens]]
 symbol = "USDC"

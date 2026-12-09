@@ -154,13 +154,17 @@ cargo build --release
 RIVO_HEADLESS=true ./target/release/rivo serve --config config.testnet.toml
 ```
 
-也可以直接使用 Docker Compose（纯 Rust 两阶段构建，默认启用 Headless 模式）：
+也可以直接使用 Docker Compose（纯 Rust 两阶段构建，内置 `rivo healthcheck` 容器健康检查，默认启用 Headless 模式）：
 
 ```bash
-docker compose up --build
+# 测试网一键启动
+docker compose up -d --build
+
+# 主网一键启动（无需改代码：先复制 config.mainnet.example.toml -> config.mainnet.toml 并填入真实 xPub/冷钱包地址，在 .env 注入密钥）
+docker compose -f docker-compose.yml -f docker-compose.mainnet.yml up -d --build
 ```
 
-生产主网部署请复制 [config.mainnet.example.toml](config.mainnet.example.toml) 为 `config.mainnet.toml`（默认已加入 `.gitignore` 且默认开启 `headless = true`），替换全部占位密钥与地址（或通过环境变量注入密钥），并在正式收款前离线核对派生地址与冷钱包一致。
+生产主网部署请复制 [config.mainnet.example.toml](config.mainnet.example.toml) 为 `config.mainnet.toml`（默认已加入 `.gitignore` 且默认开启 `headless = true`），替换全部占位密钥与地址（或通过环境变量注入密钥，支持 `RIVO_CONFIG` 指定配置路径），并在正式收款前离线核对派生地址与冷钱包一致。
 
 启动后可通过管理员接口查看各链测试网实时块高与健康状态：
 

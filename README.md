@@ -154,13 +154,17 @@ For pure **Headless API-only mode** (disables all static UI routes, omits `check
 RIVO_HEADLESS=true ./target/release/rivo serve --config config.testnet.toml
 ```
 
-Or run with Docker Compose (pure 2-stage Rust container, headless by default):
+Or run with Docker Compose (pure 2-stage Rust container with built-in `rivo healthcheck`, headless by default):
 
 ```bash
-docker compose up --build
+# Testnet
+docker compose up -d --build
+
+# Mainnet (zero code changes: copy config.mainnet.example.toml -> config.mainnet.toml, set xPub/treasury addresses & secrets in .env)
+docker compose -f docker-compose.yml -f docker-compose.mainnet.yml up -d --build
 ```
 
-For production mainnet deployments, copy [config.mainnet.example.toml](config.mainnet.example.toml) to `config.mainnet.toml` (gitignored; `headless = true` by default), replace all placeholder keys/addresses (or inject secrets via environment variables), and verify address derivation offline before accepting real funds.
+For production mainnet deployments, copy [config.mainnet.example.toml](config.mainnet.example.toml) to `config.mainnet.toml` (gitignored; `headless = true` by default), replace all placeholder keys/addresses (or inject secrets via environment variables; `RIVO_CONFIG` overrides the config file path), and verify address derivation offline before accepting real funds.
 
 Check live testnet chain heights & health with your admin key:
 

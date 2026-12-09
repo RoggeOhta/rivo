@@ -1,0 +1,29 @@
+# Mainnet Docker Compose override (zero code changes — config + env vars only)
+#
+# Quick start:
+#   1. cp config.mainnet.example.toml config.mainnet.toml
+#      (fill in your cold-wallet xPub / treasury addresses)
+#   2. Export or place secrets in `.env`:
+#        RIVO_API_KEY=...
+#        RIVO_ADMIN_KEY=...
+#        RIVO_WEBHOOK_SECRET=...
+#        # Optional: RIVO_TRON_API_KEY, RIVO_EPAY_KEY, RIVO_SIGNER_KEY
+#   3. Start mainnet container:
+#        docker compose -f docker-compose.yml -f docker-compose.mainnet.yml up -d --build
+
+services:
+  rivo:
+    container_name: rivo-mainnet
+    environment:
+      RIVO_CONFIG: "/app/config.mainnet.toml"
+      RIVO_DB_PATH: "/app/data/rivo-mainnet.db"
+      RIVO_HEADLESS: "${RIVO_HEADLESS:-true}"
+      RIVO_API_KEY: "${RIVO_API_KEY:?RIVO_API_KEY must be set for mainnet}"
+      RIVO_ADMIN_KEY: "${RIVO_ADMIN_KEY:?RIVO_ADMIN_KEY must be set for mainnet}"
+      RIVO_WEBHOOK_SECRET: "${RIVO_WEBHOOK_SECRET:?RIVO_WEBHOOK_SECRET must be set for mainnet}"
+      RIVO_TRON_API_KEY: "${RIVO_TRON_API_KEY:-}"
+      RIVO_EPAY_KEY: "${RIVO_EPAY_KEY:-}"
+      RIVO_SIGNER_KEY: "${RIVO_SIGNER_KEY:-}"
+    volumes:
+      # Inherits `rivo-data:/app/data` from docker-compose.yml (DB file isolated via RIVO_DB_PATH)
+      - ./config.mainnet.toml:/app/config.mainnet.toml:ro

@@ -8,7 +8,7 @@ use reqwest::Client;
 use sha2::Sha256;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -44,22 +44,34 @@ pub async fn run_webhook_dispatcher(
     ssrf_policy: WebhookSsrfPolicy,
     alerts: AlertService,
     wakeup: Arc<Notify>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     info!("webhook outbox dispatcher started");
 
     loop {
+        if *shutdown.borrow() {
+            info!("webhook outbox dispatcher shutting down cleanly");
+            break;
+        }
         let now = Utc::now().timestamp();
         let due = match storage.fetch_due_webhooks(now, 20).await {
             Ok(items) => items,
             Err(e) => {
                 warn!(error = %e, "failed to fetch due webhooks");
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
                 continue;
             }
         };
 
         if due.is_empty() {
             tokio::select! {
+                _ = shutdown.changed() => {
+                    info!("webhook outbox dispatcher shutting down cleanly");
+                    break;
+                }
                 _ = wakeup.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }

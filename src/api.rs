@@ -527,6 +527,12 @@ async fn rates_handler(
     symbols.sort();
     symbols.dedup();
 
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        state.pricing.prefetch_rates(&symbols, &fiat),
+    )
+    .await;
+
     let futs = symbols.into_iter().map(|sym| {
         let pricing = state.pricing.clone();
         let fiat_c = fiat.clone();
@@ -1285,6 +1291,14 @@ async fn build_checkout_session_view(
     let mut unique_syms: Vec<String> = assets.iter().map(|a| a.symbol.clone()).collect();
     unique_syms.sort();
     unique_syms.dedup();
+
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        state
+            .pricing
+            .prefetch_rates(&unique_syms, &sess.fiat_currency),
+    )
+    .await;
 
     // Fetch indicative quotes in parallel with a tight timeout so a slow exchange never hangs the checkout page
     let futs = unique_syms.into_iter().map(|sym| {

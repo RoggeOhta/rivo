@@ -17,7 +17,9 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::warn;
 
-const MAX_SOL_TX_CACHE: usize = 512;
+const MAX_SOL_TX_CACHE: usize = 2048;
+const MAX_SOL_TREASURY_PAGES: usize = 5;
+const MAX_SOL_DERIVED_PAGES: usize = 2;
 
 type FinalizedTxCache = HashMap<(String, String), Option<ObservedTransfer>>;
 
@@ -81,6 +83,42 @@ impl SolAdapter {
             .await?;
         v.as_u64()
             .ok_or_else(|| ChainError::Transient("invalid getSlot response".into()))
+    }
+
+    async fn fetch_signature_pages(
+        &self,
+        watch_address: &str,
+        oldest_min_ts: i64,
+        limit: usize,
+        max_pages: usize,
+    ) -> Result<Vec<SigInfo>, ChainError> {
+        let mut all = Vec::new();
+        let mut before: Option<String> = None;
+
+        for _ in 0..max_pages.max(1) {
+            let mut opts = json!({ "limit": limit, "commitment": "confirmed" });
+            if let Some(ref cursor) = before {
+                opts["before"] = json!(cursor);
+            }
+            let sigs_val = self
+                .rpc_call("getSignaturesForAddress", json!([watch_address, opts]))
+                .await?;
+            let page: Vec<SigInfo> = serde_json::from_value(sigs_val)
+                .map_err(|e| ChainError::Transient(format!("parse sol sigs: {e}")))?;
+            let page_len = page.len();
+            let last_sig = page.last().map(|s| s.signature.clone());
+            let oldest_bt = page.last().and_then(|s| s.block_time);
+            all.extend(page);
+
+            if page_len < limit || oldest_bt.is_some_and(|bt| bt < oldest_min_ts) {
+                break;
+            }
+            match last_sig {
+                Some(sig) => before = Some(sig),
+                None => break,
+            }
+        }
+        Ok(all)
     }
 }
 
@@ -252,25 +290,37 @@ impl ChainAdapter for SolAdapter {
     ) -> Result<HashMap<String, Vec<ObservedTransfer>>, ChainError> {
         let mut results: HashMap<String, Vec<ObservedTransfer>> = HashMap::new();
         // Per-poll RPC deduplication caches so N concurrent TreasuryAmount invoices on one cold treasury ATA
-        // make 1 `getSignaturesForAddress` call and 1 `getTransaction` call per signature instead of N×.
+        // make bounded paginated `getSignaturesForAddress` calls and 1 `getTransaction` call per signature instead of N×.
         let mut sigs_cache: HashMap<String, Vec<SigInfo>> = HashMap::new();
         let mut tx_cache: HashMap<String, Value> = HashMap::new();
 
+        let mut oldest_min_ts: HashMap<String, i64> = HashMap::new();
         for inv in invoices {
-            let limit = if inv.address_mode == AddressMode::TreasuryAmount {
-                50
+            let skew = if inv.address_mode == AddressMode::TreasuryAmount {
+                5
             } else {
-                20
+                30
+            };
+            let min_ts = inv.created_at.saturating_sub(skew);
+            oldest_min_ts
+                .entry(inv.watch_address.clone())
+                .and_modify(|cur| *cur = (*cur).min(min_ts))
+                .or_insert(min_ts);
+        }
+
+        for inv in invoices {
+            let (limit, max_pages) = if inv.address_mode == AddressMode::TreasuryAmount {
+                (50usize, MAX_SOL_TREASURY_PAGES)
+            } else {
+                (20usize, MAX_SOL_DERIVED_PAGES)
             };
             if !sigs_cache.contains_key(&inv.watch_address) {
-                let sigs_val = self
-                    .rpc_call(
-                        "getSignaturesForAddress",
-                        json!([inv.watch_address, { "limit": limit, "commitment": "confirmed" }]),
-                    )
+                let min_ts = *oldest_min_ts
+                    .get(&inv.watch_address)
+                    .unwrap_or(&inv.created_at);
+                let sigs = self
+                    .fetch_signature_pages(&inv.watch_address, min_ts, limit, max_pages)
                     .await?;
-                let sigs: Vec<SigInfo> = serde_json::from_value(sigs_val)
-                    .map_err(|e| ChainError::Transient(format!("parse sol sigs: {e}")))?;
                 sigs_cache.insert(inv.watch_address.clone(), sigs);
             }
 
@@ -541,5 +591,65 @@ mod tests {
             extract_sol_credit(&spl_tx, "Treasury111", Some("UsdcMint")),
             10_500_000
         );
+    }
+
+    #[tokio::test]
+    async fn sol_signature_pagination_follows_before_cursor_until_cutoff() {
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new().route(
+            "/",
+            post(|Json(body): Json<Value>| async move {
+                let before = body
+                    .pointer("/params/1/before")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let res = match before.as_deref() {
+                    None => json!([
+                        { "signature": "sig1", "slot": 102, "err": null, "blockTime": 1_700_000_200, "confirmationStatus": "finalized" },
+                        { "signature": "sig2", "slot": 101, "err": null, "blockTime": 1_700_000_150, "confirmationStatus": "finalized" }
+                    ]),
+                    Some("sig2") => json!([
+                        { "signature": "sig3", "slot": 100, "err": null, "blockTime": 1_700_000_100, "confirmationStatus": "finalized" },
+                        { "signature": "sig4", "slot": 99, "err": null, "blockTime": 1_699_999_900, "confirmationStatus": "finalized" }
+                    ]),
+                    _ => json!([]),
+                };
+                Json(json!({ "jsonrpc": "2.0", "id": 1, "result": res }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let adapter = SolAdapter::new(
+            Network::Mainnet,
+            SolChainConfig {
+                enabled: true,
+                rpc_urls: vec![format!("http://{addr}")],
+                default_mode: SolMode::Reference,
+                allow_checkout_derived: true,
+                treasury_address: "11111111111111111111111111111111".into(),
+                address_mode: AddressMode::TreasuryAmount,
+                treasury_max_fiat: None,
+                amount_suffix_step_atomic: None,
+                pool_low_watermark: 20,
+                tokens: vec![],
+            },
+            Client::new(),
+        );
+
+        let sigs = adapter
+            .fetch_signature_pages("TreasuryATA", 1_700_000_000, 2, 5)
+            .await
+            .unwrap();
+        assert_eq!(sigs.len(), 4);
+        assert_eq!(sigs[2].signature, "sig3");
+        assert_eq!(sigs[3].signature, "sig4");
+
+        server.abort();
     }
 }

@@ -151,16 +151,24 @@ impl SignerAppConfig {
         let mut cfg: SignerAppConfig = toml::from_str(&raw)
             .map_err(|e| DomainError::InvalidInput(format!("invalid signer TOML config: {e}")))?;
 
-        if let Ok(v) = std::env::var("RIVO_SIGNER_KEY") {
+        if let Ok(v) = std::env::var("RIVO_SIGNER_KEY")
+            && !v.trim().is_empty()
+        {
             cfg.signer_key = v;
         }
-        if let Ok(v) = std::env::var("RIVO_GATEWAY_URL") {
+        if let Ok(v) = std::env::var("RIVO_GATEWAY_URL")
+            && !v.trim().is_empty()
+        {
             cfg.gateway_url = v;
         }
-        if let Ok(v) = std::env::var("RIVO_TRON_API_KEY") {
+        if let Ok(v) = std::env::var("RIVO_TRON_API_KEY")
+            && !v.trim().is_empty()
+        {
             cfg.rpc.tron_api_key = v;
         }
-        if let Ok(v) = std::env::var("RIVO_HTTP_USER_AGENT") {
+        if let Ok(v) = std::env::var("RIVO_HTTP_USER_AGENT")
+            && !v.trim().is_empty()
+        {
             cfg.http_user_agent = v;
         }
 
@@ -522,6 +530,9 @@ pub struct EvmChainConfig {
     pub block_time_secs: Option<u64>,
     #[serde(default)]
     pub max_lookback_blocks: Option<u64>,
+    /// Maximum block span per `eth_getLogs` RPC call (defaults to 1000; automatically halves on RPC range errors)
+    #[serde(default)]
+    pub log_chunk_size: Option<u64>,
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
 }
@@ -539,6 +550,7 @@ impl Default for EvmChainConfig {
             amount_suffix_step_atomic: None,
             block_time_secs: None,
             max_lookback_blocks: None,
+            log_chunk_size: None,
             tokens: Vec::new(),
         }
     }
@@ -678,7 +690,7 @@ impl Default for EpayConfig {
 }
 
 fn default_epay_fiat() -> String {
-    "CNY".into()
+    "USD".into()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -700,50 +712,52 @@ impl AppConfig {
         let mut cfg: AppConfig = toml::from_str(&raw)
             .map_err(|e| DomainError::InvalidInput(format!("invalid TOML config: {e}")))?;
 
-        // Allow environment variables to override sensitive configuration values
-        if let Ok(v) = std::env::var("RIVO_BIND") {
+        // Allow non-empty environment variables to override sensitive configuration values
+        // (ignoring empty strings prevents Docker Compose `${VAR:-}` placeholders from clobbering TOML values)
+        let non_empty_env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        if let Some(v) = non_empty_env("RIVO_BIND") {
             cfg.server.bind = v;
         }
-        if let Ok(v) = std::env::var("RIVO_API_KEY") {
+        if let Some(v) = non_empty_env("RIVO_API_KEY") {
             cfg.server.api_key = v;
         }
-        if let Ok(v) = std::env::var("RIVO_ADMIN_KEY") {
+        if let Some(v) = non_empty_env("RIVO_ADMIN_KEY") {
             cfg.server.admin_key = v;
         }
-        if let Ok(v) = std::env::var("RIVO_WEBHOOK_SECRET") {
+        if let Some(v) = non_empty_env("RIVO_WEBHOOK_SECRET") {
             cfg.server.webhook_secret = v;
         }
-        if let Ok(v) = std::env::var("RIVO_DB_PATH") {
+        if let Some(v) = non_empty_env("RIVO_DB_PATH") {
             cfg.server.db_path = v;
         }
-        if let Ok(v) = std::env::var("RIVO_TRON_API_KEY") {
+        if let Some(v) = non_empty_env("RIVO_TRON_API_KEY") {
             cfg.chains.tron.api_key = v;
         }
-        if let Ok(v) = std::env::var("RIVO_EPAY_KEY") {
+        if let Some(v) = non_empty_env("RIVO_EPAY_KEY") {
             cfg.epay.key = v;
         }
-        if let Ok(v) = std::env::var("RIVO_XMR_PUBLIC_SPEND_KEY") {
+        if let Some(v) = non_empty_env("RIVO_XMR_PUBLIC_SPEND_KEY") {
             cfg.chains.xmr.public_spend_key = v;
         }
-        if let Ok(v) = std::env::var("RIVO_XMR_PRIVATE_VIEW_KEY") {
+        if let Some(v) = non_empty_env("RIVO_XMR_PRIVATE_VIEW_KEY") {
             cfg.chains.xmr.private_view_key = v;
         }
-        if let Ok(v) = std::env::var("RIVO_TELEGRAM_BOT_TOKEN") {
+        if let Some(v) = non_empty_env("RIVO_TELEGRAM_BOT_TOKEN") {
             cfg.alerts.telegram_bot_token = v;
         }
-        if let Ok(v) = std::env::var("RIVO_TELEGRAM_CHAT_ID") {
+        if let Some(v) = non_empty_env("RIVO_TELEGRAM_CHAT_ID") {
             cfg.alerts.telegram_chat_id = v;
         }
-        if let Ok(v) = std::env::var("RIVO_ALERT_WEBHOOK_URL") {
+        if let Some(v) = non_empty_env("RIVO_ALERT_WEBHOOK_URL") {
             cfg.alerts.webhook_url = v;
         }
-        if let Ok(v) = std::env::var("RIVO_SIGNER_KEY") {
+        if let Some(v) = non_empty_env("RIVO_SIGNER_KEY") {
             cfg.payouts.signer_key = v;
         }
-        if let Ok(v) = std::env::var("RIVO_WEBHOOK_HEADER_PREFIX") {
+        if let Some(v) = non_empty_env("RIVO_WEBHOOK_HEADER_PREFIX") {
             cfg.server.webhook_header_prefix = v;
         }
-        if let Ok(v) = std::env::var("RIVO_HTTP_USER_AGENT") {
+        if let Some(v) = non_empty_env("RIVO_HTTP_USER_AGENT") {
             cfg.server.http_user_agent = v;
         }
         if let Ok(v) = std::env::var("RIVO_HEADLESS") {
@@ -880,6 +894,11 @@ impl AppConfig {
                         "chains.{chain}.treasury_max_fiat must be > 0"
                     )));
                 }
+            }
+            if evm_cfg.log_chunk_size == Some(0) {
+                return Err(DomainError::InvalidInput(format!(
+                    "chains.{chain}.log_chunk_size must be >= 1"
+                )));
             }
             for t in &evm_cfg.tokens {
                 if !crate::crypto::validate_eth_address(&t.contract) {
@@ -1300,5 +1319,15 @@ mod tests {
             err.contains("mainnet refused to start"),
             "unexpected err: {err}"
         );
+    }
+
+    #[test]
+    fn defaults_to_usd_and_rejects_zero_log_chunk_size() {
+        assert_eq!(EpayConfig::default().fiat_currency, "USD");
+        let raw = include_str!("../config.testnet.toml");
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        cfg.chains.eth.log_chunk_size = Some(0);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("log_chunk_size"), "unexpected err: {err}");
     }
 }
