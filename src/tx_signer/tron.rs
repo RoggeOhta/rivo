@@ -1,6 +1,7 @@
 use crate::domain::AtomicAmount;
 use crate::tx_signer::{
     SecretKeyBytes, SignedTxReceipt, SignerError, TransferIntent, TxConfirmation,
+    sanitize_reqwest_error, sanitize_url_for_log,
 };
 use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
 use reqwest::Client;
@@ -816,20 +817,29 @@ pub async fn sign_and_broadcast_tron(
             raw_tx: signed_json,
             estimated_fee_atomic: None,
             broadcasted: false,
+            used_nonce: None,
         });
     }
 
-    let (bcast, used_endpoint_idx) = match tron_post_with_index(
+    // Hard lease-deadline check immediately before broadcast AND across failover endpoints
+    intent.check_broadcast_deadline()?;
+
+    let (bcast, used_endpoint_idx) = match tron_post_with_index_deadline(
         http,
         api_urls,
         api_key,
         "/wallet/broadcasttransaction",
         unsigned_tx,
+        intent.broadcast_deadline,
     )
     .await
     {
         Ok(v) => v,
         Err(err) => {
+            if matches!(err, SignerError::Transient(ref m) if m.starts_with("PREBROADCAST_RETRYABLE:"))
+            {
+                return Err(err);
+            }
             // Ambiguous network error during TRON broadcast: probe once by deterministic txID; never auto-retry a fresh tx!
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             if let Ok(found) = tron_post(
@@ -848,6 +858,7 @@ pub async fn sign_and_broadcast_tron(
                     raw_tx: signed_json,
                     estimated_fee_atomic: None,
                     broadcasted: true,
+                    used_nonce: None,
                 });
             }
             return Err(SignerError::BroadcastUncertain {
@@ -872,6 +883,7 @@ pub async fn sign_and_broadcast_tron(
                 raw_tx: signed_json,
                 estimated_fee_atomic: None,
                 broadcasted: true,
+                used_nonce: None,
             });
         }
         // Sleep 4s (covering TRON's 3s block interval) and probe by deterministic txID before deciding
@@ -892,6 +904,7 @@ pub async fn sign_and_broadcast_tron(
                 raw_tx: signed_json,
                 estimated_fee_atomic: None,
                 broadcasted: true,
+                used_nonce: None,
             });
         }
         let msg_hex = bcast.get("message").and_then(Value::as_str).unwrap_or("");
@@ -930,6 +943,7 @@ pub async fn sign_and_broadcast_tron(
         raw_tx: signed_json,
         estimated_fee_atomic: None,
         broadcasted: true,
+        used_nonce: None,
     })
 }
 
@@ -1065,15 +1079,16 @@ pub async fn verify_tron_api_urls_network(
             Ok(resp) => match resp.error_for_status() {
                 Ok(ok) => match ok.json::<Value>().await {
                     Ok(val) => {
+                        let safe_base = sanitize_url_for_log(base);
                         let Some(block_id) = val.get("blockID").and_then(Value::as_str) else {
-                            last_transient = format!("TRON getblockbynum(0) missing blockID on {base}");
+                            last_transient = format!("TRON getblockbynum(0) missing blockID on {safe_base}");
                             continue;
                         };
                         let id_lc = block_id.to_ascii_lowercase();
                         let is_mainnet = id_lc == crate::chains::tron::TRON_MAINNET_GENESIS_BLOCK_ID;
                         if want_mainnet != is_mainnet || id_lc.is_empty() {
                             return Err(SignerError::Permanent(format!(
-                                "TRON API genesis blockID mismatch on {base} for network {network}: got {id_lc}"
+                                "TRON API genesis blockID mismatch on {safe_base} for network {network}: got {id_lc}"
                             )));
                         }
                         if let Ok(mut c) = cache.lock() {
@@ -1081,11 +1096,11 @@ pub async fn verify_tron_api_urls_network(
                         }
                         verified_urls.push(base.clone());
                     }
-                    Err(e) => last_transient = e.to_string(),
+                    Err(e) => last_transient = sanitize_reqwest_error(&e),
                 },
-                Err(e) => last_transient = e.to_string(),
+                Err(e) => last_transient = sanitize_reqwest_error(&e),
             },
-            Err(e) => last_transient = e.to_string(),
+            Err(e) => last_transient = sanitize_reqwest_error(&e),
         }
     }
     if verified_urls.is_empty() {
@@ -1115,6 +1130,17 @@ async fn tron_post_with_index(
     path: &str,
     body: Value,
 ) -> Result<(Value, usize), SignerError> {
+    tron_post_with_index_deadline(http, api_urls, api_key, path, body, None).await
+}
+
+async fn tron_post_with_index_deadline(
+    http: &Client,
+    api_urls: &[String],
+    api_key: &str,
+    path: &str,
+    body: Value,
+    deadline: Option<std::time::Instant>,
+) -> Result<(Value, usize), SignerError> {
     if api_urls.is_empty() {
         return Err(SignerError::Permanent(format!(
             "no TRON API URLs configured for {path}"
@@ -1122,8 +1148,32 @@ async fn tron_post_with_index(
     }
     let mut last_err = String::new();
     for (i, base) in api_urls.iter().enumerate() {
+        let req_timeout = if let Some(dl) = deadline {
+            match dl.checked_duration_since(std::time::Instant::now()) {
+                Some(rem) if rem >= std::time::Duration::from_secs(1) => {
+                    Some(rem.min(std::time::Duration::from_secs(20)))
+                }
+                _ => {
+                    if i == 0 {
+                        return Err(SignerError::Transient(
+                            "PREBROADCAST_RETRYABLE: payout lease deadline exceeded before broadcast"
+                                .into(),
+                        ));
+                    }
+                    last_err = format!(
+                        "{last_err}; lease deadline reached before failover endpoint {i}"
+                    );
+                    break;
+                }
+            }
+        } else {
+            None
+        };
         let url = format!("{}{}", base.trim_end_matches('/'), path);
         let mut req = http.post(&url).json(&body);
+        if let Some(t) = req_timeout {
+            req = req.timeout(t);
+        }
         if !api_key.is_empty() {
             req = req.header("TRON-PRO-API-KEY", api_key);
         }
@@ -1131,14 +1181,15 @@ async fn tron_post_with_index(
             Ok(resp) => match resp.error_for_status() {
                 Ok(ok) => match ok.json::<Value>().await {
                     Ok(v) => return Ok((v, i)),
-                    Err(e) => last_err = e.to_string(),
+                    Err(e) => last_err = sanitize_reqwest_error(&e),
                 },
-                Err(e) => last_err = e.to_string(),
+                Err(e) => last_err = sanitize_reqwest_error(&e),
             },
-            Err(e) => last_err = e.to_string(),
+            Err(e) => last_err = sanitize_reqwest_error(&e),
         }
         if i + 1 < api_urls.len() {
-            warn!(path, url, error = %last_err, "tron signer api failed, failing over");
+            let safe_base = sanitize_url_for_log(base);
+            warn!(path, url = %safe_base, error = %last_err, "tron signer api failed, failing over");
         }
     }
     Err(SignerError::Transient(format!(
@@ -1238,6 +1289,7 @@ mod tests {
             decimals: 6,
             to_address: to_addr,
             amount_atomic: AtomicAmount(5_000_000),
+            broadcast_deadline: None,
         };
 
         // Valid protobuf passes

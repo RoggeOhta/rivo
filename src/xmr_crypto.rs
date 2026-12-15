@@ -1,6 +1,7 @@
 use crate::domain::{DomainError, Network};
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::IsIdentity;
 use std::collections::{HashMap, HashSet};
 use tiny_keccak::{Hasher, Keccak};
 use zeroize::Zeroize;
@@ -32,20 +33,43 @@ impl Drop for XmrViewKeys {
 impl XmrViewKeys {
     pub fn from_hex(public_spend_hex: &str, private_view_hex: &str) -> Result<Self, DomainError> {
         let spend_bytes = decode_hex32(public_spend_hex, "public_spend_key")?;
-        let view_bytes = decode_hex32(private_view_hex, "private_view_key")?;
+        let mut view_bytes = decode_hex32(private_view_hex, "private_view_key")?;
 
         let public_spend = CompressedEdwardsY(spend_bytes)
             .decompress()
             .ok_or_else(|| {
+                view_bytes.zeroize();
                 DomainError::InvalidInput("invalid XMR public_spend_key point".into())
             })?;
-        let private_view = Scalar::from_bytes_mod_order(view_bytes);
+        if public_spend.is_identity() || public_spend.is_small_order() {
+            view_bytes.zeroize();
+            return Err(DomainError::InvalidInput(
+                "invalid XMR public_spend_key: identity or small-order torsion point".into(),
+            ));
+        }
+        let maybe_view: Option<Scalar> = Scalar::from_canonical_bytes(view_bytes).into();
+        view_bytes.zeroize();
+        let private_view = maybe_view.ok_or_else(|| {
+            DomainError::InvalidInput(
+                "invalid XMR private_view_key: non-canonical scalar (>= curve order)".into(),
+            )
+        })?;
+        if private_view == Scalar::ZERO {
+            return Err(DomainError::InvalidInput(
+                "invalid XMR private_view_key: zero scalar".into(),
+            ));
+        }
 
         Ok(Self {
             public_spend,
             private_view,
             private_view_bytes: private_view.to_bytes(),
         })
+    }
+
+    /// Returns true if `public_spend` lies strictly in the prime-order Ed25519 subgroup (required for mainnet spend keys).
+    pub fn is_spend_key_torsion_free(&self) -> bool {
+        self.public_spend.is_torsion_free()
     }
 
     /// Offline derivation of a standard Monero subaddress (major, minor); returns (95-char Base58 address, 32-byte hex of subaddress public spend key D)
@@ -154,8 +178,30 @@ pub fn parse_tx_extra_pubkeys(extra: &[u8]) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
                 }
                 i = end;
             }
-            // TX_EXTRA_MERGE_MINING_TAG / TX_EXTRA_MYSTERIOUS_MINERGATE_TAG (varint len + bytes)
-            0x03 | 0xde => {
+            // TX_EXTRA_MERGE_MINING_TAG (tag 0x03): official Monero `wallet2` deserializes
+            // the length-prefixed slice as `varint(depth) || 32-byte merkle_root` and aborts
+            // `parse_tx_extra` if the inner structure is invalid.
+            0x03 => {
+                let Some((len, next)) = read_varint(extra, i) else {
+                    break;
+                };
+                let Some(end) = next.checked_add(len as usize) else {
+                    break;
+                };
+                if end > extra.len() {
+                    break;
+                }
+                let inner = &extra[next..end];
+                let Some((_, inner_next)) = read_varint(inner, 0) else {
+                    break;
+                };
+                if inner_next.checked_add(32) != Some(inner.len()) {
+                    break;
+                }
+                i = end;
+            }
+            // TX_EXTRA_MYSTERIOUS_MINERGATE_TAG (varint len + bytes)
+            0xde => {
                 let Some((len, next)) = read_varint(extra, i) else {
                     break;
                 };
@@ -333,7 +379,11 @@ fn subaddress_secret_scalar(view_key_bytes: &[u8; 32], major: u32, minor: u32) -
     buf[8..40].copy_from_slice(view_key_bytes);
     buf[40..44].copy_from_slice(&major.to_le_bytes());
     buf[44..48].copy_from_slice(&minor.to_le_bytes());
-    Scalar::from_bytes_mod_order(keccak256(&buf))
+    let mut digest = keccak256(&buf);
+    buf.zeroize();
+    let scalar = Scalar::from_bytes_mod_order(digest);
+    digest.zeroize();
+    scalar
 }
 
 fn compute_view_tag(derivation: &[u8; 32], idx_varint: &[u8]) -> u8 {
@@ -406,6 +456,14 @@ fn read_varint(data: &[u8], mut pos: usize) -> Option<(u64, usize)> {
     while pos < data.len() && shift < 64 {
         let b = data[pos];
         pos += 1;
+        // Match official Monero `tools::read_varint`: reject 64-bit overflow (10th byte > 1)
+        // and non-canonical overlong representations (trailing 0x00 byte with shift > 0).
+        if shift == 63 && b > 1 {
+            return None;
+        }
+        if b == 0 && shift > 0 {
+            return None;
+        }
         val |= u64::from(b & 0x7f) << shift;
         if b & 0x80 == 0 {
             return Some((val, pos));
@@ -610,5 +668,43 @@ mod tests {
             p3.is_empty(),
             "0x01 after oversized (>255B) 0x02 TX_EXTRA_NONCE must be ignored to match wallet2"
         );
+
+        // Overlong varint (0x80 0x00 for 0) must abort parsing
+        let mut overlong = vec![0x02, 0x80, 0x00, 0x01];
+        overlong.extend_from_slice(&[0x55u8; 32]);
+        assert!(parse_tx_extra_pubkeys(&overlong).0.is_empty());
+
+        // 64-bit overflow varint (10th byte = 0x02 > 1) must abort parsing
+        let mut overflow = vec![0x02, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 0x01];
+        overflow.extend_from_slice(&[0x66u8; 32]);
+        assert!(parse_tx_extra_pubkeys(&overflow).0.is_empty());
+
+        // Malformed 0x03 merge-mining tag (len=0, missing depth+32B root) must abort parsing
+        let mut bad_mm = vec![0x03, 0x00, 0x01];
+        bad_mm.extend_from_slice(&[0x77u8; 32]);
+        assert!(parse_tx_extra_pubkeys(&bad_mm).0.is_empty());
+
+        // Valid 0x03 merge-mining tag (len=33: depth=0 + 32B merkle root) followed by 0x01 <R> passes
+        let mut good_mm = vec![0x03, 33, 0x00];
+        good_mm.extend_from_slice(&[0xABu8; 32]);
+        good_mm.push(0x01);
+        good_mm.extend_from_slice(&[0x88u8; 32]);
+        let (p_good, _) = parse_tx_extra_pubkeys(&good_mm);
+        assert_eq!(p_good, vec![[0x88u8; 32]]);
+    }
+
+    #[test]
+    fn round3_xmr_view_keys_rejects_non_canonical_zero_and_identity_keys() {
+        let valid_spend = hex::encode(EdwardsPoint::mul_base(&Scalar::from(7u64)).compress().to_bytes());
+        let valid_view = "2222222222222222222222222222222222222222222222222222222222222202";
+        assert!(XmrViewKeys::from_hex(&valid_spend, valid_view).unwrap().is_spend_key_torsion_free());
+
+        // Non-canonical private_view_key (>= l) rejected
+        assert!(XmrViewKeys::from_hex(&valid_spend, &"ff".repeat(32)).is_err());
+        // Zero private_view_key rejected
+        assert!(XmrViewKeys::from_hex(&valid_spend, &"00".repeat(32)).is_err());
+        // Identity public_spend_key rejected
+        let identity_hex = format!("01{}", "00".repeat(31));
+        assert!(XmrViewKeys::from_hex(&identity_hex, valid_view).is_err());
     }
 }

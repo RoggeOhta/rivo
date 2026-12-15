@@ -12,7 +12,8 @@ use crate::security::{
     validate_webhook_url,
 };
 use crate::storage::{
-    AuditLogEntry, CancelOutcome, SolPoolStats, Storage, SweepExportRow, WebhookOutboxItem,
+    AuditLogEntry, CancelOutcome, ForceResolveOutcome, InsertInvoiceOutcome, SolPoolStats, Storage,
+    SweepExportRow, WebhookOutboxItem,
 };
 use crate::watcher::InvoiceBroadcast;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
@@ -48,6 +49,62 @@ fn checkout_select_lock(session_id: &str) -> &'static Mutex<()> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     session_id.hash(&mut h);
     &stripes[(h.finish() as usize) % stripes.len()]
+}
+
+fn invoice_idempotency_lock(network: Network, key: &str) -> &'static Mutex<()> {
+    static STRIPES: OnceLock<[Mutex<()>; 64]> = OnceLock::new();
+    let stripes = STRIPES.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    network.as_str().hash(&mut h);
+    key.hash(&mut h);
+    &stripes[(h.finish() as usize) % stripes.len()]
+}
+
+fn reject_reserved_idempotency_key(key: &Option<String>) -> Result<(), ApiError> {
+    if let Some(k) = key {
+        let lc = k.trim().to_ascii_lowercase();
+        if lc.starts_with("sess:") || lc.starts_with("epay:") || lc.starts_with("epay-sess:") {
+            return Err(ApiError::bad_request(
+                "Idempotency-Key prefixes 'sess:', 'epay:', and 'epay-sess:' are reserved for internal flows",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Releases newly claimed Solana pool addresses or treasury amount locks if `create_invoice_core`
+/// is dropped/cancelled (e.g., request timeout or client disconnect) before DB commit.
+struct AllocationCleanupGuard {
+    storage: Storage,
+    invoice_id: String,
+    address_mode: AddressMode,
+    sol_mode: Option<SolMode>,
+    committed: bool,
+}
+
+impl Drop for AllocationCleanupGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let storage = self.storage.clone();
+        let invoice_id = self.invoice_id.clone();
+        let release_treasury = self.address_mode == AddressMode::TreasuryAmount;
+        let release_sol = self.sol_mode == Some(SolMode::Derived);
+        if !release_treasury && !release_sol {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if release_treasury {
+                    let _ = storage.release_treasury_amount_lock(&invoice_id).await;
+                }
+                if release_sol {
+                    let _ = storage.release_sol_pool_address(&invoice_id).await;
+                }
+            });
+        }
+    }
 }
 
 fn reject_reserved_metadata(meta: &Option<serde_json::Value>) -> Result<(), ApiError> {
@@ -677,6 +734,7 @@ pub(crate) struct CreateInvoiceInput {
     pub metadata: Option<serde_json::Value>,
     pub ttl_secs: Option<i64>,
     pub idempotency_key: Option<String>,
+    pub checkout_session_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -871,6 +929,8 @@ async fn create_invoice_handler(
     }
 
     reject_reserved_metadata(&req.metadata)?;
+    let idem_key = extract_key(&headers, "idempotency-key");
+    reject_reserved_idempotency_key(&idem_key)?;
     let input = CreateInvoiceInput {
         chain: req.chain,
         asset: req.asset,
@@ -884,7 +944,8 @@ async fn create_invoice_handler(
         return_url: req.return_url,
         metadata: req.metadata,
         ttl_secs: req.ttl_secs,
-        idempotency_key: extract_key(&headers, "idempotency-key"),
+        idempotency_key: idem_key,
+        checkout_session_id: None,
     };
 
     let (inv, created) = create_invoice_core(&state, input).await?;
@@ -1225,7 +1286,44 @@ pub(crate) async fn create_invoice_core(
     };
     let watch_until = expires_at + grace_secs;
 
+    // Serialize concurrent duplicate Idempotency-Key allocations BEFORE bumping HD derivation counters
+    // or claiming Solana pool addresses so duplicate retries burn 0 derivation indices.
+    let _idem_guard = match req.idempotency_key.as_deref() {
+        Some(key) => Some(invoice_idempotency_lock(state.cfg.server.network, key).lock().await),
+        None => None,
+    };
+    if let Some(ref key) = req.idempotency_key
+        && let Some(existing) = state
+            .storage
+            .find_invoice_by_idempotency(state.cfg.server.network, key)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        verify_invoice_idempotency_match(&existing, &req, &state.cfg)?;
+        if let Some(ref sess_id) = req.checkout_session_id {
+            let _ = state
+                .storage
+                .bind_invoice_to_checkout_session(sess_id, &existing.id, now)
+                .await;
+        }
+        return Ok((existing, false));
+    }
+
     let invoice_id = Uuid::new_v4().simple().to_string();
+    // Arm cleanup guard BEFORE `allocate_target` so cancellation at ANY point before DB commit
+    // releases uncommitted locks/pool rows (while SQL `NOT EXISTS (SELECT 1 FROM invoices ...)`
+    // guarantees post-commit cancellation can NEVER release a live invoice's lock/address).
+    let mut alloc_guard = AllocationCleanupGuard {
+        storage: state.storage.clone(),
+        invoice_id: invoice_id.clone(),
+        address_mode,
+        sol_mode: if asset.chain == Chain::Sol {
+            Some(req.sol_mode.unwrap_or(state.cfg.chains.sol.default_mode))
+        } else {
+            None
+        },
+        committed: false,
+    };
     let target = adapter
         .allocate_target(
             TargetAllocationRequest {
@@ -1246,6 +1344,8 @@ pub(crate) async fn create_invoice_core(
                 ApiError::bad_request(e.to_string())
             }
         })?;
+    alloc_guard.address_mode = target.address_mode;
+    alloc_guard.sol_mode = target.sol_mode;
 
     let final_expected_atomic = target.adjusted_expected_atomic.unwrap_or(expected_atomic);
 
@@ -1297,20 +1397,60 @@ pub(crate) async fn create_invoice_core(
         updated_at: now,
     };
 
-    if let Err(insert_err) = state.storage.insert_invoice(&inv).await {
-        if inv.address_mode == AddressMode::TreasuryAmount {
-            let _ = state.storage.release_treasury_amount_lock(&inv.id).await;
+    match state
+        .storage
+        .insert_invoice_checked(
+            &inv,
+            state.cfg.server.max_pending_invoices,
+            state.cfg.server.max_watchable_invoices,
+            req.checkout_session_id.as_deref(),
+            now,
+        )
+        .await
+    {
+        Ok(InsertInvoiceOutcome::Inserted) => {
+            alloc_guard.committed = true;
         }
-        if inv.sol_mode == Some(SolMode::Derived) {
-            let _ = state.storage.release_sol_pool_address(&inv.id).await;
+        Ok(InsertInvoiceOutcome::ActiveCapReached(active_count)) => {
+            if inv.address_mode == AddressMode::TreasuryAmount {
+                let _ = state.storage.release_treasury_amount_lock(&inv.id).await;
+            }
+            if inv.sol_mode == Some(SolMode::Derived) {
+                let _ = state.storage.release_sol_pool_address(&inv.id).await;
+            }
+            alloc_guard.committed = true;
+            return Err(ApiError::too_many_requests(
+                format!(
+                    "active pending invoice cap reached ({}/{})",
+                    active_count, state.cfg.server.max_pending_invoices
+                ),
+                Some(30),
+            ));
         }
-        // Handle concurrent duplicate Idempotency-Key races gracefully instead of returning 500
-        if let Some(ref key) = inv.idempotency_key
-            && let Ok(Some(existing)) = state
-                .storage
-                .find_invoice_by_idempotency(state.cfg.server.network, key)
-                .await
-        {
+        Ok(InsertInvoiceOutcome::WatchableCapReached(watchable_count)) => {
+            if inv.address_mode == AddressMode::TreasuryAmount {
+                let _ = state.storage.release_treasury_amount_lock(&inv.id).await;
+            }
+            if inv.sol_mode == Some(SolMode::Derived) {
+                let _ = state.storage.release_sol_pool_address(&inv.id).await;
+            }
+            alloc_guard.committed = true;
+            return Err(ApiError::too_many_requests(
+                format!(
+                    "watchable invoice cap reached ({}/{})",
+                    watchable_count, state.cfg.server.max_watchable_invoices
+                ),
+                Some(60),
+            ));
+        }
+        Ok(InsertInvoiceOutcome::DuplicateIdempotency(existing)) => {
+            if inv.address_mode == AddressMode::TreasuryAmount {
+                let _ = state.storage.release_treasury_amount_lock(&inv.id).await;
+            }
+            if inv.sol_mode == Some(SolMode::Derived) {
+                let _ = state.storage.release_sol_pool_address(&inv.id).await;
+            }
+            alloc_guard.committed = true;
             let crypto_amount_ok = if inv.fiat_amount.is_some() {
                 true
             } else if existing.address_mode == AddressMode::TreasuryAmount {
@@ -1339,10 +1479,25 @@ pub(crate) async fn create_invoice_core(
                     "Idempotency-Key was already used with different invoice parameters",
                 ));
             }
-            return Ok((existing, false));
+            if let Some(ref sess_id) = req.checkout_session_id {
+                let _ = state
+                    .storage
+                    .bind_invoice_to_checkout_session(sess_id, &existing.id, now)
+                    .await;
+            }
+            return Ok((*existing, false));
         }
-        warn!(invoice_id = %inv.id, error = %insert_err, "insert_invoice db error");
-        return Err(ApiError::internal("failed to persist invoice"));
+        Err(insert_err) => {
+            if inv.address_mode == AddressMode::TreasuryAmount {
+                let _ = state.storage.release_treasury_amount_lock(&inv.id).await;
+            }
+            if inv.sol_mode == Some(SolMode::Derived) {
+                let _ = state.storage.release_sol_pool_address(&inv.id).await;
+            }
+            alloc_guard.committed = true;
+            warn!(invoice_id = %inv.id, error = %insert_err, "insert_invoice db error");
+            return Err(ApiError::internal("failed to persist invoice"));
+        }
     }
 
     state.watcher_wakeup.notify_one();
@@ -1711,6 +1866,8 @@ async fn create_checkout_session_handler(
     }
 
     reject_reserved_metadata(&req.metadata)?;
+    let idem_key = extract_key(&headers, "idempotency-key");
+    reject_reserved_idempotency_key(&idem_key)?;
     let input = CreateCheckoutSessionInput {
         fiat_currency: req.fiat_currency.unwrap_or_else(|| "USD".into()),
         fiat_amount: req.fiat_amount,
@@ -1721,7 +1878,7 @@ async fn create_checkout_session_handler(
         return_url: req.return_url,
         metadata: req.metadata,
         ttl_secs: req.ttl_secs,
-        idempotency_key: extract_key(&headers, "idempotency-key"),
+        idempotency_key: idem_key,
     };
 
     let (sess, created) = create_checkout_session_core(&state, input).await?;
@@ -1829,18 +1986,49 @@ async fn select_checkout_session_handler(
     }
 
     let now = Utc::now().timestamp();
+    // Self-heal if a prior selection created the `sess:{id}` invoice before binding `checkout_sessions.invoice_id`
+    let sess_idem_key = format!("sess:{}", sess.id);
+    if let Some(existing_inv) = state
+        .storage
+        .find_invoice_by_idempotency(state.cfg.server.network, &sess_idem_key)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        state
+            .storage
+            .bind_invoice_to_checkout_session(&sess.id, &existing_inv.id, now)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let payments = state
+            .storage
+            .list_payments_for_invoice(&existing_inv.id)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        return Ok(Json(to_public_invoice_view(
+            &existing_inv,
+            Some(payments),
+            &state.cfg,
+        )));
+    }
+
     if now > sess.expires_at {
         return Err(ApiError::conflict("checkout session has expired"));
     }
 
-    if req.chain == Chain::Sol
-        && req.sol_mode == Some(SolMode::Derived)
-        && !state.cfg.chains.sol.allow_checkout_derived
-    {
-        return Err(ApiError::bad_request(
-            "solana derived mode is disabled for public checkout sessions",
-        ));
-    }
+    let effective_sol_mode = if req.chain == Chain::Sol && !state.cfg.chains.sol.allow_checkout_derived {
+        if req.sol_mode == Some(SolMode::Derived) {
+            return Err(ApiError::bad_request(
+                "solana derived mode is disabled for public checkout sessions",
+            ));
+        }
+        if req.sol_mode.is_none() && state.cfg.chains.sol.default_mode == SolMode::Derived {
+            Some(SolMode::Reference)
+        } else {
+            req.sol_mode
+        }
+    } else {
+        req.sol_mode
+    };
 
     let asset_up = req.asset.trim().to_ascii_uppercase();
     let allowed = filter_session_assets(
@@ -1864,21 +2052,24 @@ async fn select_checkout_session_handler(
         fiat_currency: Some(sess.fiat_currency.clone()),
         fiat_amount: Some(sess.fiat_amount.clone()),
         crypto_amount: None,
-        sol_mode: req.sol_mode,
+        sol_mode: effective_sol_mode,
         address_mode: None,
         external_id: sess.external_id.clone(),
         webhook_url: sess.webhook_url.clone(),
         return_url: sess.return_url.clone(),
         metadata: sess.metadata.clone(),
         ttl_secs: None, // Fresh price-lock TTL begins when the buyer selects their chain & asset
-        idempotency_key: Some(format!("sess:{}", sess.id)),
+        idempotency_key: Some(sess_idem_key),
+        checkout_session_id: Some(sess.id.clone()),
     };
 
     let (inv, _) = create_invoice_core(&state, input).await?;
-    let _ = state
+    // Ensure binding is persisted even if `create_invoice_core` returned a pre-existing invoice on fast path
+    state
         .storage
         .bind_invoice_to_checkout_session(&sess.id, &inv.id, now)
-        .await;
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let payments = state
         .storage
@@ -2662,76 +2853,39 @@ async fn admin_force_resolve(
         return Err(ApiError::bad_request("reason is required for audit trail"));
     }
 
-    let inv = state
-        .storage
-        .get_invoice(&id)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .filter(|i| i.network == state.cfg.server.network)
-        .ok_or_else(|| ApiError::not_found(format!("invoice {id} not found")))?;
-
-    if inv.status.is_terminal() {
-        return Err(ApiError::conflict(format!(
-            "invoice {id} is already in terminal status {}",
-            inv.status
-        )));
-    }
-
-    let credit_amount = match req.amount.as_deref() {
-        Some(s) if !s.trim().is_empty() => AtomicAmount::parse_decimal_ceil(s, inv.decimals)
-            .map_err(|e| ApiError::bad_request(e.to_string()))?,
-        _ => AtomicAmount(
-            inv.expected_atomic
-                .0
-                .saturating_sub(inv.confirmed_atomic.0)
-                .max(1),
-        ),
-    };
-
-    let manual_tx = ObservedTransfer {
-        tx_hash: format!("manual_{}", Uuid::new_v4().simple()),
-        output_index: 0,
-        amount: credit_amount,
-        block_height: None,
-        block_hash: Some(reason.chars().take(128).collect()),
-        confirmations: inv.required_confirmations,
-        is_confirmed: true,
-        stealth_key: None,
-    };
-
-    tracing::warn!(
-        invoice_id = %inv.id,
-        reason,
-        credit_atomic = %credit_amount,
-        "admin force-resolved invoice"
-    );
-
     let now = Utc::now().timestamp();
-    let (updated, event) = state
+    let (updated, event) = match state
         .storage
-        .apply_observations_and_transition(
-            &inv,
-            &[manual_tx],
-            false,
+        .force_resolve_invoice(
+            state.cfg.server.network,
+            &id,
+            reason,
+            req.amount.as_deref(),
             now,
             state.cfg.server.tolerance_bps,
         )
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-
-    let _ = state
-        .storage
-        .record_audit_log(
-            Some(&inv.id),
-            "force_resolve",
-            Some(serde_json::json!({
-                "reason": reason,
-                "credit_atomic": credit_amount.to_string(),
-                "new_status": updated.status.as_str(),
-            })),
-            now,
-        )
-        .await;
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        ForceResolveOutcome::NotFound => {
+            return Err(ApiError::not_found(format!("invoice {id} not found")));
+        }
+        ForceResolveOutcome::Conflict(msg) => return Err(ApiError::conflict(msg)),
+        ForceResolveOutcome::BadRequest(msg) => return Err(ApiError::bad_request(msg)),
+        ForceResolveOutcome::Resolved {
+            invoice,
+            event,
+            credit_amount,
+        } => {
+            tracing::warn!(
+                invoice_id = %invoice.id,
+                reason,
+                credit_atomic = %credit_amount,
+                "admin force-resolved invoice"
+            );
+            (*invoice, event)
+        }
+    };
 
     let _ = state.tx_events.send(InvoiceBroadcast {
         invoice: updated.clone(),

@@ -2,6 +2,7 @@ use crate::crypto::derive_solana_ata;
 use crate::domain::AtomicAmount;
 use crate::tx_signer::{
     SecretKeyBytes, SignedTxReceipt, SignerError, TransferIntent, TxConfirmation,
+    sanitize_reqwest_error, sanitize_url_for_log,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use reqwest::Client;
@@ -299,6 +300,11 @@ pub async fn sign_and_broadcast_sol_with_ata_creation(
     let mut instructions = Vec::new();
 
     if let Some(ref mint) = intent.contract {
+        // Guard against nested ATA-of-an-ATA token burn: if a caller mistakenly passes an SPL Token
+        // Account (ATA) or executable program as `to_address`, deriving an ATA owned by a Tokenkeg
+        // account would permanently burn both the SPL tokens and ATA rent.
+        validate_sol_spl_recipient_owner(http, rpc_urls, &intent.to_address).await?;
+
         let spl_bal = get_spl_balance(http, rpc_urls, &from_address, mint).await?;
         if spl_bal < intent.amount_atomic.0 {
             return Err(SignerError::Permanent(format!(
@@ -458,10 +464,14 @@ pub async fn sign_and_broadcast_sol_with_ata_creation(
             raw_tx: tx_b64,
             estimated_fee_atomic: Some(AtomicAmount(estimated_fee)),
             broadcasted: false,
+            used_nonce: None,
         });
     }
 
-    match sol_rpc_call(
+    // Hard lease-deadline check immediately before broadcast AND across failover endpoints
+    intent.check_broadcast_deadline()?;
+
+    match sol_rpc_call_with_deadline(
         http,
         rpc_urls,
         "sendTransaction",
@@ -473,6 +483,7 @@ pub async fn sign_and_broadcast_sol_with_ata_creation(
                 "maxRetries": 3
             }
         ]),
+        intent.broadcast_deadline,
     )
     .await
     {
@@ -493,9 +504,17 @@ pub async fn sign_and_broadcast_sol_with_ata_creation(
                 raw_tx: tx_b64,
                 estimated_fee_atomic: Some(AtomicAmount(estimated_fee)),
                 broadcasted: true,
+                used_nonce: None,
             })
         }
         Err(err) => {
+            // Guaranteed pre-broadcast errors on endpoint 0 (e.g. lease deadline exceeded before
+            // transmission or preflight "Blockhash not found") MUST return Transient directly so
+            // LocalSpendLedger aborts cleanly and the payout retries rather than wedging in BroadcastUncertain.
+            if matches!(err, SignerError::Transient(ref m) if m.starts_with("PREBROADCAST_RETRYABLE:"))
+            {
+                return Err(err);
+            }
             let lower = err.to_string().to_ascii_lowercase();
             if lower.contains("already been processed") {
                 return Ok(SignedTxReceipt {
@@ -504,6 +523,7 @@ pub async fn sign_and_broadcast_sol_with_ata_creation(
                     raw_tx: tx_b64,
                     estimated_fee_atomic: Some(AtomicAmount(estimated_fee)),
                     broadcasted: true,
+                    used_nonce: None,
                 });
             }
             // Probe signature status on-chain BEFORE accepting Permanent failure (guards multi-RPC failover where node 0 mined it)
@@ -525,6 +545,7 @@ pub async fn sign_and_broadcast_sol_with_ata_creation(
                     raw_tx: tx_b64,
                     estimated_fee_atomic: Some(AtomicAmount(estimated_fee)),
                     broadcasted: true,
+                    used_nonce: None,
                 });
             }
             if matches!(err, SignerError::Permanent(_)) {
@@ -671,14 +692,15 @@ pub async fn verify_sol_rpc_urls_network(
             Ok(resp) => match resp.error_for_status() {
                 Ok(ok) => match ok.json::<Value>().await {
                     Ok(parsed) => {
+                        let safe_url = sanitize_url_for_log(url);
                         let Some(genesis) = parsed.get("result").and_then(Value::as_str) else {
-                            last_transient = format!("getGenesisHash missing string result on {url}");
+                            last_transient = format!("getGenesisHash missing string result on {safe_url}");
                             continue;
                         };
                         let is_mainnet = genesis == crate::chains::sol::SOL_MAINNET_GENESIS;
                         if want_mainnet != is_mainnet || genesis.is_empty() {
                             return Err(SignerError::Permanent(format!(
-                                "Solana RPC genesis hash mismatch on {url} for network {network}: got {genesis}"
+                                "Solana RPC genesis hash mismatch on {safe_url} for network {network}: got {genesis}"
                             )));
                         }
                         if let Ok(mut c) = cache.lock() {
@@ -686,11 +708,11 @@ pub async fn verify_sol_rpc_urls_network(
                         }
                         verified_urls.push(url.clone());
                     }
-                    Err(e) => last_transient = e.to_string(),
+                    Err(e) => last_transient = sanitize_reqwest_error(&e),
                 },
-                Err(e) => last_transient = e.to_string(),
+                Err(e) => last_transient = sanitize_reqwest_error(&e),
             },
-            Err(e) => last_transient = e.to_string(),
+            Err(e) => last_transient = sanitize_reqwest_error(&e),
         }
     }
     if verified_urls.is_empty() {
@@ -707,6 +729,16 @@ async fn sol_rpc_call(
     method: &str,
     params: Value,
 ) -> Result<Value, SignerError> {
+    sol_rpc_call_with_deadline(http, rpc_urls, method, params, None).await
+}
+
+async fn sol_rpc_call_with_deadline(
+    http: &Client,
+    rpc_urls: &[String],
+    method: &str,
+    params: Value,
+    deadline: Option<std::time::Instant>,
+) -> Result<Value, SignerError> {
     if rpc_urls.is_empty() {
         return Err(SignerError::Permanent(format!(
             "no Solana RPC URLs configured for {method}"
@@ -714,13 +746,38 @@ async fn sol_rpc_call(
     }
     let mut last_err = String::new();
     for (i, url) in rpc_urls.iter().enumerate() {
+        let req_timeout = if let Some(dl) = deadline {
+            match dl.checked_duration_since(std::time::Instant::now()) {
+                Some(rem) if rem >= std::time::Duration::from_secs(1) => {
+                    Some(rem.min(std::time::Duration::from_secs(20)))
+                }
+                _ => {
+                    if i == 0 {
+                        return Err(SignerError::Transient(
+                            "PREBROADCAST_RETRYABLE: payout lease deadline exceeded before broadcast"
+                                .into(),
+                        ));
+                    }
+                    last_err = format!(
+                        "{last_err}; lease deadline reached before failover endpoint {i}"
+                    );
+                    break;
+                }
+            }
+        } else {
+            None
+        };
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
             "params": params,
         });
-        match http.post(url).json(&body).send().await {
+        let mut req = http.post(url).json(&body);
+        if let Some(t) = req_timeout {
+            req = req.timeout(t);
+        }
+        match req.send().await {
             Ok(resp) => match resp.error_for_status() {
                 Ok(ok) => match ok.json::<Value>().await {
                     Ok(parsed) => {
@@ -732,11 +789,26 @@ async fn sol_rpc_call(
                                 .unwrap_or("unknown sol rpc error");
                             last_err = format!("sol rpc {code}: {msg}");
                             let msg_lc = msg.to_ascii_lowercase();
-                            if msg_lc.contains("could not find account")
-                                || (method == "sendTransaction"
-                                    && i == 0
-                                    && msg_lc.contains("simulation failed"))
+                            // Preflight "Blockhash not found" on endpoint 0 is guaranteed pre-broadcast
+                            // (node rejected before submission); return retryable Transient immediately
+                            // without failing over or wedging into BroadcastUncertain.
+                            if method == "sendTransaction"
+                                && i == 0
+                                && msg_lc.contains("simulation failed")
+                                && msg_lc.contains("blockhash not found")
                             {
+                                return Err(SignerError::Transient(format!(
+                                    "PREBROADCAST_RETRYABLE: {last_err}"
+                                )));
+                            }
+                            // Never treat `could not find account` as Permanent on `sendTransaction`
+                            // (failover node lag after node 0 accepted tx would abort LocalSpendLedger!).
+                            let is_permanent_read_miss =
+                                method != "sendTransaction" && msg_lc.contains("could not find account");
+                            let is_permanent_send_sim = method == "sendTransaction"
+                                && i == 0
+                                && msg_lc.contains("simulation failed");
+                            if is_permanent_read_miss || is_permanent_send_sim {
                                 return Err(SignerError::Permanent(last_err));
                             }
                         } else if let Some(result) = parsed.get("result") {
@@ -745,19 +817,58 @@ async fn sol_rpc_call(
                             last_err = "empty sol rpc result".into();
                         }
                     }
-                    Err(e) => last_err = e.to_string(),
+                    Err(e) => last_err = sanitize_reqwest_error(&e),
                 },
-                Err(e) => last_err = e.to_string(),
+                Err(e) => last_err = sanitize_reqwest_error(&e),
             },
-            Err(e) => last_err = e.to_string(),
+            Err(e) => last_err = sanitize_reqwest_error(&e),
         }
         if i + 1 < rpc_urls.len() {
-            warn!(method, url, error = %last_err, "sol signer rpc failed, failing over");
+            let safe_url = sanitize_url_for_log(url);
+            warn!(method, url = %safe_url, error = %last_err, "sol signer rpc failed, failing over");
         }
     }
     Err(SignerError::Transient(format!(
         "sol rpc {method} failed across all endpoints: {last_err}"
     )))
+}
+
+const TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+/// Rejects SPL transfer destinations that are themselves SPL Token Accounts (ATAs) or executable
+/// programs, preventing accidental creation of an unspendable nested ATA-of-an-ATA.
+/// Standard wallets (uninitialized or System Program) and PDA multisigs (e.g. Squads) remain allowed.
+async fn validate_sol_spl_recipient_owner(
+    http: &Client,
+    rpc_urls: &[String],
+    to_address: &str,
+) -> Result<(), SignerError> {
+    let v = sol_rpc_call(
+        http,
+        rpc_urls,
+        "getAccountInfo",
+        json!([to_address, { "encoding": "base64", "commitment": "confirmed" }]),
+    )
+    .await?;
+    let Some(val) = v.get("value").filter(|x| !x.is_null()) else {
+        return Ok(()); // Uninitialized wallet EOA is valid
+    };
+    if val
+        .get("executable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(SignerError::Permanent(format!(
+            "refusing SPL transfer to executable Solana program address ({to_address}); supply a wallet owner address"
+        )));
+    }
+    let owner = val.get("owner").and_then(Value::as_str).unwrap_or("");
+    if owner == TOKEN_PROGRAM_ID || owner == TOKEN_2022_PROGRAM_ID {
+        return Err(SignerError::Permanent(format!(
+            "refusing SPL transfer to existing SPL Token Account / ATA ({to_address}); supply the wallet owner address instead to avoid burning tokens in a nested ATA"
+        )));
+    }
+    Ok(())
 }
 
 fn encode_short_u16(buf: &mut Vec<u8>, mut val: u16) {

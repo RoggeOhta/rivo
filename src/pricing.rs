@@ -399,7 +399,7 @@ impl PricingService {
         }
 
         let url = format!("https://api.kraken.com/0/public/Ticker?pair={pair}");
-        let resp: KrakenResp = self
+        let raw_resp = self
             .http
             .get(url)
             .timeout(FAST_UPSTREAM_TIMEOUT)
@@ -407,10 +407,8 @@ impl PricingService {
             .await
             .map_err(|e| e.to_string())?
             .error_for_status()
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
             .map_err(|e| e.to_string())?;
+        let resp: KrakenResp = read_json_bounded(raw_resp).await?;
 
         if !resp.error.is_empty() {
             return Err(resp.error.join(", "));
@@ -452,7 +450,7 @@ impl PricingService {
         }
 
         let url = format!("https://api.binance.com/api/v3/ticker/price?symbol={symbol}");
-        let resp: BinancePrice = self
+        let raw_resp = self
             .http
             .get(url)
             .timeout(FAST_UPSTREAM_TIMEOUT)
@@ -460,10 +458,8 @@ impl PricingService {
             .await
             .map_err(|e| e.to_string())?
             .error_for_status()
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
             .map_err(|e| e.to_string())?;
+        let resp: BinancePrice = read_json_bounded(raw_resp).await?;
         let dec = Decimal::from_str(&resp.price).map_err(|e| e.to_string())?;
         if dec <= Decimal::ZERO {
             return Err(format!("non-positive binance rate: {dec}"));
@@ -496,7 +492,7 @@ impl PricingService {
         }
 
         let url = format!("https://www.okx.com/api/v5/market/ticker?instId={inst_id}");
-        let resp: OkxResp = self
+        let raw_resp = self
             .http
             .get(url)
             .timeout(FAST_UPSTREAM_TIMEOUT)
@@ -504,10 +500,8 @@ impl PricingService {
             .await
             .map_err(|e| e.to_string())?
             .error_for_status()
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
             .map_err(|e| e.to_string())?;
+        let resp: OkxResp = read_json_bounded(raw_resp).await?;
         let last = resp
             .data
             .into_iter()
@@ -648,7 +642,7 @@ impl PricingService {
         struct OpenErResp {
             rates: HashMap<String, serde_json::Value>,
         }
-        let resp: OpenErResp = self
+        let raw_resp = self
             .http
             .get("https://open.er-api.com/v6/latest/USD")
             .timeout(FAST_UPSTREAM_TIMEOUT)
@@ -656,10 +650,8 @@ impl PricingService {
             .await
             .map_err(|e| e.to_string())?
             .error_for_status()
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
             .map_err(|e| e.to_string())?;
+        let resp: OpenErResp = read_json_bounded(raw_resp).await?;
         Ok(parse_fx_rates_map(resp.rates))
     }
 
@@ -668,7 +660,7 @@ impl PricingService {
         struct FrankfurterResp {
             rates: HashMap<String, serde_json::Value>,
         }
-        let resp: FrankfurterResp = self
+        let raw_resp = self
             .http
             .get("https://api.frankfurter.app/latest?from=USD")
             .timeout(FAST_UPSTREAM_TIMEOUT)
@@ -676,10 +668,8 @@ impl PricingService {
             .await
             .map_err(|e| e.to_string())?
             .error_for_status()
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
             .map_err(|e| e.to_string())?;
+        let resp: FrankfurterResp = read_json_bounded(raw_resp).await?;
         Ok(parse_fx_rates_map(resp.rates))
     }
 
@@ -706,7 +696,7 @@ impl PricingService {
             ids.join(",")
         );
 
-        let body: HashMap<String, HashMap<String, serde_json::Value>> = self
+        let raw_resp = self
             .http
             .get(url)
             .timeout(FAST_UPSTREAM_TIMEOUT)
@@ -714,10 +704,9 @@ impl PricingService {
             .await
             .map_err(|e| e.to_string())?
             .error_for_status()
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
             .map_err(|e| e.to_string())?;
+        let body: HashMap<String, HashMap<String, serde_json::Value>> =
+            read_json_bounded(raw_resp).await?;
 
         let mut out = HashMap::new();
         for (cid, syms) in id_to_syms {
@@ -744,7 +733,7 @@ impl PricingService {
             "https://api.coingecko.com/api/v3/simple/price?ids={coin_id}&vs_currencies={vs}"
         );
 
-        let body: HashMap<String, HashMap<String, serde_json::Value>> = self
+        let raw_resp = self
             .http
             .get(url)
             .timeout(FAST_UPSTREAM_TIMEOUT)
@@ -752,10 +741,9 @@ impl PricingService {
             .await
             .map_err(|e| e.to_string())?
             .error_for_status()
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
             .map_err(|e| e.to_string())?;
+        let body: HashMap<String, HashMap<String, serde_json::Value>> =
+            read_json_bounded(raw_resp).await?;
 
         let raw = body
             .get(coin_id)
@@ -768,6 +756,32 @@ impl PricingService {
         }
         Ok(Some(dec))
     }
+}
+
+const MAX_PRICE_RESPONSE_BYTES: usize = 256 * 1024;
+
+async fn read_json_bounded<T: serde::de::DeserializeOwned>(
+    mut resp: reqwest::Response,
+) -> Result<T, String> {
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_PRICE_RESPONSE_BYTES
+    {
+        return Err(format!(
+            "price feed response exceeds {} byte limit",
+            MAX_PRICE_RESPONSE_BYTES
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > MAX_PRICE_RESPONSE_BYTES {
+            return Err(format!(
+                "price feed response exceeds {} byte limit",
+                MAX_PRICE_RESPONSE_BYTES
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| e.to_string())
 }
 
 fn coingecko_coin_id(asset: &str) -> Option<&'static str> {

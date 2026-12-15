@@ -540,6 +540,7 @@ fn bench_domain_and_signing(c: &mut Criterion) {
         decimals: 6,
         to_address: tron_to,
         amount_atomic: AtomicAmount(5_000_000),
+        broadcast_deadline: None,
     };
     group.bench_function("tron_protobuf_verify_and_sign", |b| {
         b.iter(|| {

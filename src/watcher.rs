@@ -101,34 +101,40 @@ pub async fn run_watcher_loop(ctx: Arc<WatcherContext>, mut shutdown: watch::Rec
                     // blocking polling for all other healthy chains.
                     let poll_res = tokio::time::timeout(
                         Duration::from_secs(45),
-                        adapter.check_invoices_checked(&invs),
+                        adapter.check_invoices_detailed(&invs),
                     )
                     .await;
-                    let (observations, incomplete_ids, scan_ok) = match poll_res {
-                        Ok(Ok((map, incomplete))) => (map, incomplete, true),
+                    let (report, scan_ok) = match poll_res {
+                        Ok(Ok(rep)) => (rep, true),
                         Ok(Err(e)) => {
                             let err_str = e.to_string();
                             warn!(chain = %chain, error = %err_str, "chain poll failed; keeping existing state");
                             ctx_clone.alerts.notify_chain_unhealthy(chain, &err_str);
-                            (HashMap::new(), std::collections::HashSet::new(), false)
+                            (crate::chains::CheckInvoicesReport::default(), false)
                         }
                         Err(_) => {
                             let err_str = "chain poll timed out after 45s".to_string();
                             warn!(chain = %chain, error = %err_str, "chain poll timed out; keeping existing state");
                             ctx_clone.alerts.notify_chain_unhealthy(chain, &err_str);
-                            (HashMap::new(), std::collections::HashSet::new(), false)
+                            (crate::chains::CheckInvoicesReport::default(), false)
                         }
                     };
                     let check_now = Utc::now().timestamp();
                     for inv in invs {
-                        let transfers = observations.get(&inv.id).map(Vec::as_slice).unwrap_or(&[]);
-                        let authoritative = scan_ok && !incomplete_ids.contains(&inv.id);
+                        let transfers = report
+                            .observations
+                            .get(&inv.id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let authoritative = scan_ok && !report.incomplete_ids.contains(&inv.id);
+                        let scan_floor = report.scan_floor_heights.get(&inv.id).copied();
                         match ctx_clone
                             .storage
-                            .apply_observations_and_transition(
+                            .apply_observations_and_transition_with_scan_floor(
                                 &inv,
                                 transfers,
                                 authoritative,
+                                scan_floor,
                                 check_now,
                                 ctx_clone.cfg.server.tolerance_bps,
                             )

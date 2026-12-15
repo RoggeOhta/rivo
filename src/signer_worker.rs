@@ -4,7 +4,7 @@ use crate::payout_api::PayoutView;
 use crate::security::jittered_duration;
 use crate::tx_signer::evm::{
     EvmFeeBounds, check_evm_tx_confirmation, evm_address_from_key,
-    sign_and_broadcast_evm_with_bounds,
+    is_evm_tx_absent_and_mempool_clear, seed_evm_nonce_floor, sign_and_broadcast_evm_with_bounds,
 };
 use crate::tx_signer::sol::{
     check_sol_tx_confirmation, sol_address_from_key,
@@ -133,6 +133,14 @@ struct SpendLogEntry {
     aborted: bool,
     #[serde(default)]
     uncertain: bool,
+    #[serde(default)]
+    reported_uncertain: bool,
+    #[serde(default)]
+    resolved_uncertain: bool,
+    #[serde(default)]
+    from_address: Option<String>,
+    #[serde(default)]
+    nonce: Option<u64>,
     chain: Chain,
     asset: String,
     #[serde(default = "default_legacy_decimals")]
@@ -162,10 +170,56 @@ struct LedgerEntry {
 
 /// Rent exemption cost (in lamports) to create a standard SPL Associated Token Account (~0.00203928 SOL).
 const SOL_ATA_RENT_LAMPORTS: u128 = 2_039_280;
+/// Minimum remaining lease TTL (in seconds) required before broadcasting a signed transaction so
+/// slow pre-broadcast RPC failover can never submit after the gateway lease has expired (>= 20s HTTP timeout).
+const LEASE_BROADCAST_SAFETY_MARGIN_SECS: i64 = 20;
 /// Maximum gateway HTTP response body size accepted by the isolated signer (1 MiB).
 const MAX_GATEWAY_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum number of broadcasted payouts processed per confirmation poll cycle.
 const MAX_BROADCASTED_POLL_BATCH: usize = 200;
+
+fn default_daily_native_fee_cap(chain: Chain) -> &'static str {
+    match chain {
+        Chain::Eth | Chain::Base | Chain::Arbitrum => "0.5",
+        Chain::Bsc => "1.0",
+        Chain::Polygon => "100",
+        Chain::Tron => "1000",
+        Chain::Sol => "0.2",
+        Chain::Xmr => "0.1",
+    }
+}
+
+fn native_fee_decimals(chain: Chain) -> u8 {
+    if chain.is_evm() {
+        18
+    } else if chain == Chain::Tron {
+        6
+    } else if chain == Chain::Sol {
+        9
+    } else {
+        12
+    }
+}
+
+fn estimated_worst_case_native_fee(
+    chain: Chain,
+    is_token: bool,
+    evm_bounds: EvmFeeBounds,
+) -> Option<AtomicAmount> {
+    if chain.is_evm() {
+        // Reserve full `max_gas_limit * max_fee_per_gas_wei` upfront so a malicious recipient contract
+        // receive() or RPC gas inflation can NEVER exceed the reserved budget (reconciled down to
+        // actual signed `receipt.estimated_fee_atomic` immediately upon broadcast).
+        let wei = u128::from(evm_bounds.max_gas_limit).saturating_mul(evm_bounds.max_fee_per_gas_wei);
+        Some(AtomicAmount(wei))
+    } else if chain == Chain::Tron {
+        // TRON TRC-20 fee_limit cap (50 TRX) vs TRX bandwidth/activation (~1.1 TRX)
+        let sun = if is_token { 50_000_000u128 } else { 1_100_000u128 };
+        Some(AtomicAmount(sun))
+    } else {
+        None
+    }
+}
 
 /// Strictly validates gateway-supplied `payout.id` before interpolating into URL paths or storing in the ledger.
 fn is_valid_payout_id(id: &str) -> bool {
@@ -203,12 +257,23 @@ async fn read_bounded_json<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&buf).map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone)]
+struct UncertainEvmRecord {
+    ts: i64,
+    tx_hash: Option<String>,
+    reported_to_gateway: bool,
+}
+
 /// Durable local rolling 24h spend ledger & `payout_id` deduplication journal inside the isolated signer process
 /// (Defense-in-Depth against compromised/replayed gateway or crash/restart cap resets).
 struct LocalSpendLedger {
     entries: Vec<LedgerEntry>,
     /// All payout IDs ever reserved/signed by this signer, distinguishing confirmed Broadcasted from Uncertain/Reserved.
     seen_payouts: HashMap<String, SeenPayoutState>,
+    /// Unresolved EVM `BroadcastUncertain` payouts per chain (`payout_id -> UncertainEvmRecord`).
+    /// Excludes paused chains from `/v1/signer/lease` (avoiding cross-chain starvation) and lets
+    /// `poll_broadcasted_confirmations` probe/unblock them safely once finalized or operator-resolved.
+    uncertain_evm_payouts: HashMap<Chain, HashMap<String, UncertainEvmRecord>>,
     path: Option<PathBuf>,
     /// Advisory exclusive file lock preventing two concurrent signer processes from multiplying 24h caps or corrupting JSONL.
     _lock_file: Option<std::fs::File>,
@@ -252,6 +317,8 @@ impl LocalSpendLedger {
         }
         let mut entries: Vec<LedgerEntry> = Vec::new();
         let mut seen_payouts: HashMap<String, SeenPayoutState> = HashMap::new();
+        let mut uncertain_evm_payouts: HashMap<Chain, HashMap<String, UncertainEvmRecord>> =
+            HashMap::new();
         if let Some(ref p) = path_buf
             && p.exists()
         {
@@ -275,10 +342,38 @@ impl LocalSpendLedger {
                         line_no + 1
                     )
                 })?;
+                // Restore persisted EVM nonce floor across signer restarts and `--once` cron invocations
+                if item.chain.is_evm()
+                    && !item.aborted
+                    && !item.uncertain
+                    && let (Some(from_addr), Some(nonce)) = (&item.from_address, item.nonce)
+                {
+                    seed_evm_nonce_floor(item.chain, from_addr, nonce);
+                }
+                if item.resolved_uncertain {
+                    if let Some(ref pid) = item.payout_id
+                        && let Some(map) = uncertain_evm_payouts.get_mut(&item.chain)
+                    {
+                        map.remove(pid);
+                    }
+                    continue;
+                }
+                if item.reported_uncertain {
+                    if let Some(ref pid) = item.payout_id
+                        && let Some(map) = uncertain_evm_payouts.get_mut(&item.chain)
+                        && let Some(slot) = map.get_mut(pid)
+                    {
+                        slot.reported_to_gateway = true;
+                    }
+                    continue;
+                }
                 if item.aborted {
                     if let Some(ref pid) = item.payout_id {
                         seen_payouts.remove(pid);
                         entries.retain(|e| e.payout_id.as_deref() != Some(pid.as_str()));
+                        if let Some(map) = uncertain_evm_payouts.get_mut(&item.chain) {
+                            map.remove(pid);
+                        }
                     }
                     continue;
                 }
@@ -288,8 +383,28 @@ impl LocalSpendLedger {
                         .or_insert(SeenPayoutState::Reserved);
                     if item.uncertain {
                         *entry = SeenPayoutState::Uncertain(item.tx_hash.clone());
+                        if item.chain.is_evm() {
+                            let prev_reported = uncertain_evm_payouts
+                                .get(&item.chain)
+                                .and_then(|m| m.get(pid))
+                                .is_some_and(|s| s.reported_to_gateway);
+                            uncertain_evm_payouts
+                                .entry(item.chain)
+                                .or_default()
+                                .insert(
+                                    pid.clone(),
+                                    UncertainEvmRecord {
+                                        ts: item.ts,
+                                        tx_hash: item.tx_hash.clone(),
+                                        reported_to_gateway: prev_reported,
+                                    },
+                                );
+                        }
                     } else if let Some(ref tx) = item.tx_hash {
                         *entry = SeenPayoutState::Broadcasted(tx.clone());
+                        if let Some(map) = uncertain_evm_payouts.get_mut(&item.chain) {
+                            map.remove(pid);
+                        }
                     }
                 }
                 if item.ts >= cutoff {
@@ -314,9 +429,136 @@ impl LocalSpendLedger {
         Ok(Self {
             entries,
             seen_payouts,
+            uncertain_evm_payouts,
             path: path_buf,
             _lock_file: lock_file,
         })
+    }
+
+    fn has_uncertain_evm_payout(&self, chain: Chain) -> bool {
+        self.uncertain_evm_payouts
+            .get(&chain)
+            .is_some_and(|m| !m.is_empty())
+    }
+
+    fn list_uncertain_evm_payouts(&self) -> Vec<(Chain, String, UncertainEvmRecord)> {
+        let mut out = Vec::new();
+        for (&chain, map) in &self.uncertain_evm_payouts {
+            for (pid, rec) in map {
+                out.push((chain, pid.clone(), rec.clone()));
+            }
+        }
+        out
+    }
+
+    fn mark_uncertain_reported(&mut self, now_ts: i64, chain: Chain, payout_id: &str) {
+        let maybe_tx = if let Some(slot) = self
+            .uncertain_evm_payouts
+            .get_mut(&chain)
+            .and_then(|m| m.get_mut(payout_id))
+        {
+            slot.reported_to_gateway = true;
+            Some(slot.tx_hash.clone())
+        } else {
+            None
+        };
+        if let Some(tx_hash) = maybe_tx {
+            let _ = self.persist_entry(&SpendLogEntry {
+                ts: now_ts,
+                payout_id: Some(payout_id.to_string()),
+                tx_hash,
+                aborted: false,
+                uncertain: false,
+                reported_uncertain: true,
+                resolved_uncertain: false,
+                from_address: None,
+                nonce: None,
+                chain,
+                asset: chain.native_symbol().to_string(),
+                decimals: native_fee_decimals(chain),
+                amount_atomic: "0".into(),
+            });
+        }
+    }
+
+    fn resolve_uncertain_evm_payout(&mut self, now_ts: i64, chain: Chain, payout_id: &str) {
+        let removed = self
+            .uncertain_evm_payouts
+            .get_mut(&chain)
+            .and_then(|m| m.remove(payout_id))
+            .is_some();
+        if removed {
+            let _ = self.persist_entry(&SpendLogEntry {
+                ts: now_ts,
+                payout_id: Some(payout_id.to_string()),
+                tx_hash: None,
+                aborted: false,
+                uncertain: false,
+                reported_uncertain: false,
+                resolved_uncertain: true,
+                from_address: None,
+                nonce: None,
+                chain,
+                asset: chain.native_symbol().to_string(),
+                decimals: native_fee_decimals(chain),
+                amount_atomic: "0".into(),
+            });
+        }
+    }
+
+    /// Reconciles an upfront conservative worst-case native fee reservation down to the actual signed
+    /// or confirmed fee so low-gas L2s & staked-Energy TRON wallets aren't throttled while worst-case
+    /// drain caps remain strictly enforced before broadcast. On disk I/O errors, preserves fee accounting.
+    fn reconcile_fee_reservation(
+        &mut self,
+        now_ts: i64,
+        fee_entry_id: &str,
+        chain: Chain,
+        fee_asset: String,
+        fee_decimals: u8,
+        actual_max_fee: AtomicAmount,
+    ) {
+        if let Err(e) = self.persist_entry(&SpendLogEntry {
+            ts: now_ts,
+            payout_id: Some(fee_entry_id.to_string()),
+            tx_hash: None,
+            aborted: true,
+            uncertain: false,
+            reported_uncertain: false,
+            resolved_uncertain: false,
+            from_address: None,
+            nonce: None,
+            chain,
+            asset: fee_asset.clone(),
+            decimals: fee_decimals,
+            amount_atomic: "0".into(),
+        }) {
+            warn!(fee_entry_id, error = %e, "failed persisting fee reconciliation abort; keeping conservative fee reservation");
+            return;
+        }
+        self.seen_payouts.remove(fee_entry_id);
+        self.entries
+            .retain(|e| e.payout_id.as_deref() != Some(fee_entry_id));
+        if let Err(e) = self.reserve_before_broadcast(
+            now_ts,
+            fee_entry_id,
+            chain,
+            fee_asset.clone(),
+            fee_decimals,
+            actual_max_fee,
+        ) {
+            warn!(fee_entry_id, error = %e, "failed persisting reconciled actual fee; retaining actual fee in memory");
+            self.seen_payouts
+                .insert(fee_entry_id.to_string(), SeenPayoutState::Reserved);
+            self.entries.push(LedgerEntry {
+                ts: now_ts,
+                payout_id: Some(fee_entry_id.to_string()),
+                chain,
+                asset: fee_asset,
+                decimals: fee_decimals,
+                amount: actual_max_fee,
+            });
+        }
     }
 
     fn previously_seen(&self, payout_id: &str) -> Option<&SeenPayoutState> {
@@ -365,6 +607,10 @@ impl LocalSpendLedger {
             tx_hash: None,
             aborted: false,
             uncertain: false,
+            reported_uncertain: false,
+            resolved_uncertain: false,
+            from_address: None,
+            nonce: None,
             chain,
             asset: asset.clone(),
             decimals,
@@ -403,6 +649,10 @@ impl LocalSpendLedger {
             tx_hash: None,
             aborted: true,
             uncertain: false,
+            reported_uncertain: false,
+            resolved_uncertain: false,
+            from_address: None,
+            nonce: None,
             chain,
             asset,
             decimals,
@@ -410,8 +660,9 @@ impl LocalSpendLedger {
         });
     }
 
-    /// Records the broadcasted `tx_hash` for an already-reserved `payout_id` (best-effort append + fsync).
-    fn record_tx_hash(
+    /// Records the broadcasted `tx_hash` (and optional EVM `from_address`/`nonce` floor) for an already-reserved `payout_id`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_tx_hash_with_nonce(
         &mut self,
         now_ts: i64,
         payout_id: &str,
@@ -419,6 +670,8 @@ impl LocalSpendLedger {
         chain: Chain,
         asset: String,
         decimals: u8,
+        from_address: Option<String>,
+        nonce: Option<u64>,
     ) {
         self.seen_payouts.insert(
             payout_id.to_string(),
@@ -430,11 +683,28 @@ impl LocalSpendLedger {
             tx_hash: Some(tx_hash.to_string()),
             aborted: false,
             uncertain: false,
+            reported_uncertain: false,
+            resolved_uncertain: false,
+            from_address,
+            nonce,
             chain,
             asset,
             decimals,
             amount_atomic: "0".into(),
         });
+    }
+
+    #[cfg(test)]
+    fn record_tx_hash(
+        &mut self,
+        now_ts: i64,
+        payout_id: &str,
+        tx_hash: &str,
+        chain: Chain,
+        asset: String,
+        decimals: u8,
+    ) {
+        self.record_tx_hash_with_nonce(now_ts, payout_id, tx_hash, chain, asset, decimals, None, None);
     }
 
     /// Records an UNCERTAIN broadcast `tx_hash` so re-leases report `broadcast_uncertain` (NEVER `broadcasted`).
@@ -451,12 +721,26 @@ impl LocalSpendLedger {
             payout_id.to_string(),
             SeenPayoutState::Uncertain(Some(tx_hash.to_string())),
         );
+        if chain.is_evm() {
+            self.uncertain_evm_payouts.entry(chain).or_default().insert(
+                payout_id.to_string(),
+                UncertainEvmRecord {
+                    ts: now_ts,
+                    tx_hash: Some(tx_hash.to_string()),
+                    reported_to_gateway: false,
+                },
+            );
+        }
         let _ = self.persist_entry(&SpendLogEntry {
             ts: now_ts,
             payout_id: Some(payout_id.to_string()),
             tx_hash: Some(tx_hash.to_string()),
             aborted: false,
             uncertain: true,
+            reported_uncertain: false,
+            resolved_uncertain: false,
+            from_address: None,
+            nonce: None,
             chain,
             asset,
             decimals,
@@ -542,31 +826,47 @@ pub async fn run_signer_worker(
 
     let mut ledger = LocalSpendLedger::load(cfg.spend_log_path.as_deref())?;
     let mut last_confirm_poll = 0i64;
+    // Safe finality floors before marking broadcasted payouts confirmed OR reverted (`failed_on_chain`)
+    // so shallow PoS reorgs (especially Polygon Bor) can never prematurely unlock a double payout.
     let mut chain_confs: HashMap<Chain, u64> = HashMap::new();
-    chain_confs.insert(Chain::Eth, 3);
-    chain_confs.insert(Chain::Base, 3);
-    chain_confs.insert(Chain::Arbitrum, 3);
-    chain_confs.insert(Chain::Bsc, 6);
-    chain_confs.insert(Chain::Polygon, 6);
+    chain_confs.insert(Chain::Eth, 12);
+    chain_confs.insert(Chain::Base, 12);
+    chain_confs.insert(Chain::Arbitrum, 12);
+    chain_confs.insert(Chain::Bsc, 15);
+    chain_confs.insert(Chain::Polygon, 128);
 
     loop {
         let now = Utc::now().timestamp();
 
-        // 1. Poll & lease next approved payout
-        match lease_one(&http, &cfg, &enabled_chains).await {
-            Ok(Some(payout)) => {
-                process_leased_payout(&http, &cfg, &keys, &mut ledger, &payout, dry_run).await;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                warn!(error = %e, "failed to poll gateway /v1/signer/lease");
+        // 1. Poll & lease next approved payout, excluding EVM chains currently paused on an
+        //    unresolved `BroadcastUncertain` tx so they cannot head-of-line starve healthy chains.
+        let lease_chains: Vec<Chain> = if dry_run {
+            enabled_chains.clone()
+        } else {
+            enabled_chains
+                .iter()
+                .copied()
+                .filter(|c| !c.is_evm() || !ledger.has_uncertain_evm_payout(*c))
+                .collect()
+        };
+        if !lease_chains.is_empty() {
+            match lease_one(&http, &cfg, &lease_chains).await {
+                Ok(Some(payout)) => {
+                    process_leased_payout(&http, &cfg, &keys, &mut ledger, &payout, dry_run).await;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(error = %e, "failed to poll gateway /v1/signer/lease");
+                }
             }
         }
 
-        // 2. Periodically track confirmation status of broadcasted payouts
+        // 2. Periodically track confirmation status of broadcasted & uncertain payouts
         if now - last_confirm_poll >= cfg.confirm_poll_secs as i64 || run_once {
             last_confirm_poll = now;
-            if let Err(e) = poll_broadcasted_confirmations(&http, &cfg, &chain_confs).await {
+            if let Err(e) =
+                poll_broadcasted_confirmations(&http, &cfg, &keys, &chain_confs, &mut ledger).await
+            {
                 warn!(error = %e, "failed to poll broadcasted payout confirmations");
             }
         }
@@ -661,6 +961,35 @@ async fn process_leased_payout(
         return;
     };
 
+    // Enforce lease expiration deadline BEFORE signing/broadcasting so slow pre-broadcast RPC calls
+    // can never broadcast a payout after its lease expired and was cancelled/rejected/requeued.
+    let lease_now = Utc::now().timestamp();
+    let broadcast_deadline = if let Some(exp) = payout.lease_expires_at {
+        let remaining = exp.saturating_sub(lease_now);
+        if remaining <= LEASE_BROADCAST_SAFETY_MARGIN_SECS {
+            warn!(
+                payout_id = %payout.id,
+                remaining_secs = remaining,
+                "leased payout too close to lease_expires_at; releasing without broadcast"
+            );
+            let _ = report_release(
+                http,
+                cfg,
+                &payout.id,
+                lease_token,
+                Some("lease TTL insufficient before broadcast; releasing cleanly"),
+            )
+            .await;
+            return;
+        }
+        Some(
+            std::time::Instant::now()
+                + Duration::from_secs((remaining - LEASE_BROADCAST_SAFETY_MARGIN_SECS) as u64),
+        )
+    } else {
+        Some(std::time::Instant::now() + Duration::from_secs(60))
+    };
+
     // Defense-in-Depth Check #1: strict network isolation
     if payout.network != cfg.network {
         let msg = format!(
@@ -673,6 +1002,8 @@ async fn process_leased_payout(
     }
 
     // Defense-in-Depth Check #2: local payout_id deduplication (prevents replay / double-spend if gateway DB restores or requeues)
+    // Runs BEFORE the chain-wide `has_uncertain_evm_payout` pause so a re-leased uncertain payout can
+    // still report its stored `prev_tx` to the gateway!
     if let Some(prev_state) = ledger.previously_seen(&payout.id).cloned() {
         match prev_state {
             SeenPayoutState::Broadcasted(prev_tx) => {
@@ -690,7 +1021,7 @@ async fn process_leased_payout(
                     payout.id
                 );
                 error!(payout_id = %payout.id, tx_hash = ?prev_tx, %msg);
-                let _ = report_broadcast_uncertain(
+                if report_broadcast_uncertain(
                     http,
                     cfg,
                     &payout.id,
@@ -698,7 +1029,11 @@ async fn process_leased_payout(
                     prev_tx.as_deref(),
                     &msg,
                 )
-                .await;
+                .await
+                .is_ok()
+                {
+                    ledger.mark_uncertain_reported(Utc::now().timestamp(), payout.chain, &payout.id);
+                }
             }
             SeenPayoutState::Reserved => {
                 let msg = format!(
@@ -710,6 +1045,25 @@ async fn process_leased_payout(
                     .await;
             }
         }
+        return;
+    }
+
+    // Serialize NEW EVM payouts behind any unresolved BroadcastUncertain tx on the same chain so the
+    // next payout cannot reuse the uncertain nonce and silently replace the in-flight tx in mempool.
+    if payout.chain.is_evm() && !dry_run && ledger.has_uncertain_evm_payout(payout.chain) {
+        warn!(
+            payout_id = %payout.id,
+            chain = %payout.chain,
+            "pausing EVM payout while a prior BroadcastUncertain tx on this chain is unresolved"
+        );
+        let _ = report_release(
+            http,
+            cfg,
+            &payout.id,
+            lease_token,
+            Some("paused: awaiting resolution of prior BroadcastUncertain EVM payout on this chain"),
+        )
+        .await;
         return;
     }
 
@@ -842,10 +1196,12 @@ async fn process_leased_payout(
             let mut rent_policy = cfg.policy.clone();
             rent_policy.min_single_amount.clear();
             if cfg.allow_uncapped_assets
-                && !rent_policy
-                    .max_daily_amount
-                    .keys()
-                    .any(|k| k.eq_ignore_ascii_case("SOL") || k.eq_ignore_ascii_case("sol:SOL"))
+                && !rent_policy.max_daily_amount.iter().any(|(k, v)| {
+                    !v.trim().is_empty()
+                        && (k.eq_ignore_ascii_case("SOL")
+                            || k.eq_ignore_ascii_case("sol:SOL")
+                            || k.eq_ignore_ascii_case("solana:SOL"))
+                })
             {
                 rent_policy
                     .max_daily_amount
@@ -896,6 +1252,106 @@ async fn process_leased_payout(
         }
     }
 
+    let evm_bounds = EvmFeeBounds {
+        max_fee_per_gas_wei: u128::from(cfg.evm_max_fee_gwei.max(1)).saturating_mul(1_000_000_000),
+        max_priority_fee_per_gas_wei: u128::from(cfg.evm_max_priority_fee_gwei.max(1))
+            .saturating_mul(1_000_000_000),
+        max_gas_limit: cfg.evm_max_gas_limit.max(21_000),
+    };
+
+    // Defense-in-Depth Check #4c: bound daily native gas/energy fee drain on EVM & TRON so a
+    // compromised gateway cannot send thousands of 1-atomic-unit token payouts to drain native TRX/ETH.
+    // Kept separate from `policy.max_daily_amount[native_sym]` so disabling native transfers never
+    // breaks legitimate token payouts, and reconciled down to actual signed `estimated_fee_atomic`
+    // upon broadcast so low-gas L2s aren't artificially throttled.
+    let fee_entry_id = format!("{}:tx_fee", payout.id);
+    let fee_asset_key = format!("{}_FEE", payout.chain.native_symbol());
+    let fee_decimals = native_fee_decimals(payout.chain);
+    let mut native_fee_reserved = false;
+    if let Some(worst_fee) =
+        estimated_worst_case_native_fee(payout.chain, expected_contract.is_some(), evm_bounds)
+    {
+        let native_sym = payout.chain.native_symbol();
+        // Allow optional per-chain or global override via `max_daily_amount["{chain}:{NATIVE}_FEE"]`
+        // or `max_daily_amount["{NATIVE}_FEE"]` while keeping transfer caps strictly decoupled.
+        let chain_fee_key = format!("{}:{fee_asset_key}", payout.chain.as_str());
+        let cap_str = cfg
+            .policy
+            .max_daily_amount
+            .iter()
+            .find(|(k, v)| !v.trim().is_empty() && k.eq_ignore_ascii_case(&chain_fee_key))
+            .or_else(|| {
+                cfg.policy
+                    .max_daily_amount
+                    .iter()
+                    .find(|(k, v)| !v.trim().is_empty() && k.eq_ignore_ascii_case(&fee_asset_key))
+            })
+            .map(|(_, v)| v.trim().to_string())
+            .unwrap_or_else(|| default_daily_native_fee_cap(payout.chain).to_string());
+        // Fail closed on Decimal parse/overflow errors rather than silently skipping the cap check
+        let (cap_dec, this_fee_dec) = match (
+            cap_str.parse::<Decimal>(),
+            worst_fee.to_decimal(fee_decimals),
+        ) {
+            (Ok(c), Ok(f)) => (c, f),
+            _ => {
+                if sol_ata_rent_reserved {
+                    ledger.abort_pre_broadcast(now, &rent_entry_id, Chain::Sol, "SOL".to_string(), 9);
+                }
+                let msg = format!(
+                    "signer rejected payout: native fee cap/estimate overflow for {}",
+                    payout.chain
+                );
+                error!(payout_id = %payout.id, %msg);
+                let _ = report_failed(http, cfg, &payout.id, lease_token, &msg, false).await;
+                return;
+            }
+        };
+        let (fee_spent_chain, _) =
+            ledger.prune_and_sum_both_decimal(payout.chain, &fee_asset_key, now);
+        if fee_spent_chain
+            .checked_add(this_fee_dec)
+            .is_none_or(|tot| tot > cap_dec)
+        {
+            if sol_ata_rent_reserved {
+                ledger.abort_pre_broadcast(now, &rent_entry_id, Chain::Sol, "SOL".to_string(), 9);
+            }
+            let msg = format!(
+                "signer rejected payout: rolling 24h native fee budget exceeded for {} ({} + {} > {} {})",
+                payout.chain, fee_spent_chain, this_fee_dec, cap_dec, native_sym
+            );
+            error!(payout_id = %payout.id, %msg, "refusing potential hot-wallet gas/energy drain");
+            let _ = report_failed(http, cfg, &payout.id, lease_token, &msg, false).await;
+            return;
+        }
+        if !dry_run {
+            if let Err(e) = ledger.reserve_before_broadcast(
+                now,
+                &fee_entry_id,
+                payout.chain,
+                fee_asset_key.clone(),
+                fee_decimals,
+                worst_fee,
+            ) {
+                if sol_ata_rent_reserved {
+                    ledger.abort_pre_broadcast(now, &rent_entry_id, Chain::Sol, "SOL".to_string(), 9);
+                }
+                error!(payout_id = %payout.id, error = %e, "CRITICAL: failed to persist native fee budget reservation");
+                let _ = report_failed(
+                    http,
+                    cfg,
+                    &payout.id,
+                    lease_token,
+                    &format!("signer local spend ledger I/O failure: {e}"),
+                    true,
+                )
+                .await;
+                return;
+            }
+            native_fee_reserved = true;
+        }
+    }
+
     let intent = TransferIntent {
         chain: payout.chain,
         network: payout.network,
@@ -904,6 +1360,7 @@ async fn process_leased_payout(
         decimals: expected_decimals,
         to_address: payout.to_address.clone(),
         amount_atomic,
+        broadcast_deadline,
     };
 
     // Durably reserve spend & payout_id on disk BEFORE signing/broadcasting (skipped in dry_run)
@@ -919,6 +1376,9 @@ async fn process_leased_payout(
     {
         if sol_ata_rent_reserved {
             ledger.abort_pre_broadcast(now, &rent_entry_id, Chain::Sol, "SOL".to_string(), 9);
+        }
+        if native_fee_reserved {
+            ledger.abort_pre_broadcast(now, &fee_entry_id, payout.chain, fee_asset_key.clone(), fee_decimals);
         }
         error!(payout_id = %payout.id, error = %e, "CRITICAL: failed to persist pre-broadcast spend journal; refusing to sign");
         let _ = report_failed(
@@ -944,13 +1404,6 @@ async fn process_leased_payout(
         dry_run,
         "signing leased payout"
     );
-
-    let evm_bounds = EvmFeeBounds {
-        max_fee_per_gas_wei: u128::from(cfg.evm_max_fee_gwei.max(1)).saturating_mul(1_000_000_000),
-        max_priority_fee_per_gas_wei: u128::from(cfg.evm_max_priority_fee_gwei.max(1))
-            .saturating_mul(1_000_000_000),
-        max_gas_limit: cfg.evm_max_gas_limit.max(21_000),
-    };
 
     let sign_res: Result<SignedTxReceipt, SignerError> = if payout.chain.is_evm() {
         match &keys.evm {
@@ -1034,13 +1487,27 @@ async fn process_leased_payout(
             .await;
         }
         Ok(receipt) => {
-            ledger.record_tx_hash(
+            if native_fee_reserved
+                && let Some(actual_max_fee) = receipt.estimated_fee_atomic
+            {
+                ledger.reconcile_fee_reservation(
+                    now,
+                    &fee_entry_id,
+                    payout.chain,
+                    fee_asset_key.clone(),
+                    fee_decimals,
+                    actual_max_fee,
+                );
+            }
+            ledger.record_tx_hash_with_nonce(
                 now,
                 &payout.id,
                 &receipt.tx_hash,
                 payout.chain,
                 canon_asset.clone(),
                 expected_decimals,
+                Some(receipt.from_address.clone()),
+                receipt.used_nonce,
             );
             info!(
                 payout_id = %payout.id,
@@ -1118,6 +1585,7 @@ async fn process_leased_payout(
                     {
                         Ok(()) => {
                             reported = true;
+                            ledger.mark_uncertain_reported(now, payout.chain, &payout.id);
                             break;
                         }
                         Err(e) => {
@@ -1163,6 +1631,15 @@ async fn process_leased_payout(
                             9,
                         );
                     }
+                    if native_fee_reserved {
+                        ledger.abort_pre_broadcast(
+                            now,
+                            &fee_entry_id,
+                            payout.chain,
+                            fee_asset_key.clone(),
+                            fee_decimals,
+                        );
+                    }
                 }
                 warn!(
                     payout_id = %payout.id,
@@ -1187,7 +1664,9 @@ async fn process_leased_payout(
 async fn poll_broadcasted_confirmations(
     http: &Client,
     cfg: &SignerAppConfig,
+    keys: &SignerKeyRing,
     chain_confs: &HashMap<Chain, u64>,
+    ledger: &mut LocalSpendLedger,
 ) -> Result<(), String> {
     let url = format!(
         "{}/v1/signer/broadcasted",
@@ -1203,6 +1682,9 @@ async fn poll_broadcasted_confirmations(
         return Err(format!("HTTP {}", resp.status()));
     }
     let list: Vec<PayoutView> = read_bounded_json(resp).await?;
+    let snapshot_complete = list.len() < 100;
+    let gateway_active_ids: std::collections::HashSet<String> =
+        list.iter().map(|p| p.id.clone()).collect();
 
     for p in list.into_iter().take(MAX_BROADCASTED_POLL_BATCH) {
         if !is_valid_payout_id(&p.id) {
@@ -1267,6 +1749,23 @@ async fn poll_broadcasted_confirmations(
         match check {
             Ok(c) if c.confirmed => {
                 info!(payout_id = %p.id, tx_hash, "broadcasted payout confirmed on-chain");
+                let confirm_now = Utc::now().timestamp();
+                if p.chain.is_evm() {
+                    ledger.resolve_uncertain_evm_payout(confirm_now, p.chain, &p.id);
+                } else if p.chain == Chain::Tron
+                    && let Some(actual_fee) = c.fee_atomic
+                {
+                    // Reconcile TRON's 50 TRX worst-case fee reservation down to actual on-chain
+                    // TRX burned (e.g., 0 TRX on staked-Energy wallets) so TRC-20 volume isn't capped at 20/day.
+                    ledger.reconcile_fee_reservation(
+                        confirm_now,
+                        &format!("{}:tx_fee", p.id),
+                        Chain::Tron,
+                        "TRX_FEE".to_string(),
+                        6,
+                        actual_fee,
+                    );
+                }
                 let _ =
                     report_confirmed(http, cfg, &p.id, lease_token, Some(tx_hash), c.fee_atomic)
                         .await;
@@ -1276,11 +1775,83 @@ async fn poll_broadcasted_confirmations(
                     .error
                     .unwrap_or_else(|| "transaction reverted/failed on-chain".into());
                 warn!(payout_id = %p.id, tx_hash, %err_msg, "broadcasted payout failed on-chain");
+                if p.chain.is_evm() {
+                    ledger.resolve_uncertain_evm_payout(Utc::now().timestamp(), p.chain, &p.id);
+                }
                 let _ = report_failed(http, cfg, &p.id, lease_token, &err_msg, false).await;
             }
             Ok(_) => {}
             Err(e) => {
                 warn!(payout_id = %p.id, tx_hash, error = %e, "failed checking payout tx confirmation");
+            }
+        }
+    }
+
+    // Also reconcile locally tracked `uncertain_evm_payouts` directly against the chain so an EVM
+    // chain can NEVER permanently deadlock if `report_broadcast_uncertain` failed or if a pre-transmission
+    // error prevented the tx from ever entering mempool and the operator already resolved it on the gateway.
+    if let Some(ref evm_key) = keys.evm
+        && let Ok(evm_from_addr) = evm_address_from_key(evm_key)
+    {
+        let now_ts = Utc::now().timestamp();
+        for (chain, pid, rec) in ledger.list_uncertain_evm_payouts() {
+            let Some(tx_hash) = rec.tx_hash else {
+                continue;
+            };
+            let ts = rec.ts;
+            let reported_to_gateway = rec.reported_to_gateway;
+            let urls = cfg.rpc.urls_for(chain);
+            let Some(expected_id) = chain.evm_chain_id(cfg.network) else {
+                continue;
+            };
+            if urls.is_empty() {
+                continue;
+            }
+            let Ok(v_urls) = crate::tx_signer::evm::verify_evm_rpc_urls_chain_id(
+                http,
+                urls,
+                expected_id,
+                chain,
+                cfg.network,
+            )
+            .await
+            else {
+                continue;
+            };
+            let req_confs = chain_confs.get(&chain).copied().unwrap_or(12);
+            if let Ok(c) = check_evm_tx_confirmation(http, &v_urls, &tx_hash, req_confs).await
+                && (c.confirmed || c.failed_on_chain)
+            {
+                info!(
+                    payout_id = %pid,
+                    chain = %chain,
+                    tx_hash = %tx_hash,
+                    confirmed = c.confirmed,
+                    "locally resolved finalized BroadcastUncertain EVM payout; unpausing chain"
+                );
+                ledger.resolve_uncertain_evm_payout(now_ts, chain, &pid);
+                continue;
+            }
+            // Only unpause an unmined uncertain payout when ALL hold:
+            // (1) `report_broadcast_uncertain` succeeded (so it's not merely stuck `leased` on gateway),
+            // (2) gateway snapshot is non-truncated (`list.len() < 100`) and no longer lists `pid`,
+            // (3) >= 5 minutes have elapsed, AND
+            // (4) EVERY verified RPC endpoint agrees `tx_hash` is absent AND `pending == latest`.
+            if reported_to_gateway
+                && snapshot_complete
+                && !gateway_active_ids.contains(&pid)
+                && now_ts.saturating_sub(ts) >= 300
+                && is_evm_tx_absent_and_mempool_clear(http, &v_urls, &tx_hash, &evm_from_addr)
+                    .await
+                    .unwrap_or(false)
+            {
+                info!(
+                    payout_id = %pid,
+                    chain = %chain,
+                    tx_hash = %tx_hash,
+                    "unpausing EVM chain: operator resolved unmined BroadcastUncertain payout and all RPCs confirm mempool is clear"
+                );
+                ledger.resolve_uncertain_evm_payout(now_ts, chain, &pid);
             }
         }
     }

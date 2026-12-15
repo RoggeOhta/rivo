@@ -125,6 +125,24 @@ pub enum CancelOutcome {
     Conflict(String),
 }
 
+pub enum ForceResolveOutcome {
+    Resolved {
+        invoice: Box<Invoice>,
+        event: Option<WebhookEventType>,
+        credit_amount: AtomicAmount,
+    },
+    NotFound,
+    Conflict(String),
+    BadRequest(String),
+}
+
+pub enum InsertInvoiceOutcome {
+    Inserted,
+    DuplicateIdempotency(Box<Invoice>),
+    ActiveCapReached(i64),
+    WatchableCapReached(i64),
+}
+
 impl Storage {
     pub async fn connect(db_path: &str) -> Result<Self, sqlx::Error> {
         if db_path != ":memory:"
@@ -336,11 +354,16 @@ impl Storage {
         rows.into_iter().map(row_to_invoice).collect()
     }
 
-    /// Release a claimed Solana pool address if `insert_invoice` subsequently fails (prevents pool exhaustion on race/retry)
+    /// Release a claimed Solana pool address ONLY if the invoice was never committed to `invoices`
+    /// (prevents post-commit cancellation races from double-assigning a live deposit address).
     pub async fn release_sol_pool_address(&self, invoice_id: &str) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "UPDATE sol_address_pool SET assigned_invoice_id = NULL WHERE assigned_invoice_id = ?",
+            "UPDATE sol_address_pool
+             SET assigned_invoice_id = NULL
+             WHERE assigned_invoice_id = ?
+               AND NOT EXISTS (SELECT 1 FROM invoices WHERE id = ?)",
         )
+        .bind(invoice_id)
         .bind(invoice_id)
         .execute(&self.pool)
         .await?;
@@ -517,72 +540,102 @@ impl Storage {
         Ok(chosen)
     }
 
+    /// Release a treasury amount lock ONLY if the invoice was never committed to `invoices`
+    /// (prevents post-commit cancellation races from freeing a live unique-amount lock).
     pub async fn release_treasury_amount_lock(&self, invoice_id: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("DELETE FROM treasury_amount_locks WHERE invoice_id = ?")
-            .bind(invoice_id)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "DELETE FROM treasury_amount_locks
+             WHERE invoice_id = ?
+               AND NOT EXISTS (SELECT 1 FROM invoices WHERE id = ?)",
+        )
+        .bind(invoice_id)
+        .bind(invoice_id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
     pub async fn insert_invoice(&self, inv: &Invoice) -> Result<(), sqlx::Error> {
-        let metadata_str = inv
-            .metadata
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
-
-        sqlx::query(
-            "INSERT INTO invoices (
-                id, idempotency_key, external_id, network, chain, asset, contract, decimals,
-                fiat_currency, fiat_amount, locked_rate, expected_atomic, received_atomic, confirmed_atomic,
-                deposit_address, watch_address, payment_ref, payment_uri, sol_mode, address_mode, derivation_index,
-                required_confirmations, current_confirmations, status, webhook_url, return_url, metadata_json,
-                cancelled_at, expires_at, watch_until, created_at, updated_at
-             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?
-             )",
-        )
-        .bind(&inv.id)
-        .bind(&inv.idempotency_key)
-        .bind(&inv.external_id)
-        .bind(inv.network.as_str())
-        .bind(inv.chain.as_str())
-        .bind(&inv.asset)
-        .bind(&inv.contract)
-        .bind(i64::from(inv.decimals))
-        .bind(&inv.fiat_currency)
-        .bind(&inv.fiat_amount)
-        .bind(&inv.locked_rate)
-        .bind(inv.expected_atomic.to_string())
-        .bind(inv.received_atomic.to_string())
-        .bind(inv.confirmed_atomic.to_string())
-        .bind(&inv.deposit_address)
-        .bind(&inv.watch_address)
-        .bind(&inv.payment_ref)
-        .bind(&inv.payment_uri)
-        .bind(inv.sol_mode.map(|m| m.as_str()))
-        .bind(inv.address_mode.as_str())
-        .bind(inv.derivation_index)
-        .bind(inv.required_confirmations as i64)
-        .bind(inv.current_confirmations as i64)
-        .bind(inv.status.as_str())
-        .bind(&inv.webhook_url)
-        .bind(&inv.return_url)
-        .bind(&metadata_str)
-        .bind(inv.cancelled_at)
-        .bind(inv.expires_at)
-        .bind(inv.watch_until)
-        .bind(inv.created_at)
-        .bind(inv.updated_at)
-        .execute(&self.pool)
-        .await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        insert_invoice_conn(&mut tx, inv).await?;
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// Atomically verifies idempotency, enforces `max_pending_invoices` / `max_watchable_invoices`
+    /// ceilings under `BEGIN IMMEDIATE`, inserts the invoice, and optionally binds an owning
+    /// `checkout_sessions.invoice_id` in the same write transaction.
+    pub async fn insert_invoice_checked(
+        &self,
+        inv: &Invoice,
+        max_pending_invoices: i64,
+        max_watchable_invoices: i64,
+        checkout_session_id: Option<&str>,
+        now_ts: i64,
+    ) -> Result<InsertInvoiceOutcome, sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        if let Some(ref key) = inv.idempotency_key {
+            let existing = sqlx::query(
+                "SELECT * FROM invoices WHERE network = ? AND idempotency_key = ?",
+            )
+            .bind(inv.network.as_str())
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(row) = existing {
+                let existing_inv = row_to_invoice(row)?;
+                return Ok(InsertInvoiceOutcome::DuplicateIdempotency(Box::new(
+                    existing_inv,
+                )));
+            }
+        }
+
+        if max_pending_invoices > 0 {
+            let active_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM invoices
+                 WHERE network = ? AND status IN ('pending', 'detected', 'confirming')",
+            )
+            .bind(inv.network.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+            if active_count >= max_pending_invoices {
+                return Ok(InsertInvoiceOutcome::ActiveCapReached(active_count));
+            }
+        }
+
+        if max_watchable_invoices > 0 {
+            let watchable_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM invoices
+                 WHERE network = ?
+                   AND status NOT IN ('paid', 'late_paid')
+                   AND watch_until >= ?",
+            )
+            .bind(inv.network.as_str())
+            .bind(now_ts)
+            .fetch_one(&mut *tx)
+            .await?;
+            if watchable_count >= max_watchable_invoices {
+                return Ok(InsertInvoiceOutcome::WatchableCapReached(watchable_count));
+            }
+        }
+
+        insert_invoice_conn(&mut tx, inv).await?;
+
+        if let Some(sess_id) = checkout_session_id {
+            sqlx::query(
+                "UPDATE checkout_sessions SET invoice_id = ?, updated_at = ?
+                 WHERE id = ? AND invoice_id IS NULL",
+            )
+            .bind(&inv.id)
+            .bind(now_ts)
+            .bind(sess_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(InsertInvoiceOutcome::Inserted)
     }
 
     /// Fetch all non-terminal invoices still inside their monitoring window (active or post-expiry grace window)
@@ -627,6 +680,29 @@ impl Storage {
         now_ts: i64,
         tolerance_bps: u32,
     ) -> Result<(Invoice, Option<WebhookEventType>), sqlx::Error> {
+        self.apply_observations_and_transition_with_scan_floor(
+            invoice,
+            transfers,
+            authoritative_scan,
+            None,
+            now_ts,
+            tolerance_bps,
+        )
+        .await
+    }
+
+    /// Extended observation persistence that accepts the chain scan's lower block height bound
+    /// (`scan_floor_height`) so confirmed partial payments older than the lookback window are never
+    /// falsely marked as `reorged`.
+    pub async fn apply_observations_and_transition_with_scan_floor(
+        &self,
+        invoice: &Invoice,
+        transfers: &[ObservedTransfer],
+        authoritative_scan: bool,
+        scan_floor_height: Option<u64>,
+        now_ts: i64,
+        tolerance_bps: u32,
+    ) -> Result<(Invoice, Option<WebhookEventType>), sqlx::Error> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         // Load latest invoice row FIRST inside the write lock so reorg & state checks never act on stale state
@@ -637,10 +713,68 @@ impl Storage {
             .await?;
         let fresh_invoice = row_to_invoice(fresh_row)?;
 
+        // Precompute the complete set of incoming (canonical_hash, output_index) keys and amounts
+        // BEFORE iterating so processing output_index = 0 never prematurely deletes output_index = 1
+        // or mutates pre-poll balance snapshots read by subsequent iterations.
+        let mut incoming_keys: std::collections::HashSet<(String, i64)> =
+            std::collections::HashSet::with_capacity(transfers.len());
+        let mut incoming_amounts: std::collections::HashMap<(String, i64), AtomicAmount> =
+            std::collections::HashMap::with_capacity(transfers.len());
+        let mut synthetic_hashes: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for t in transfers {
+            let ch = canonicalize_tx_hash(fresh_invoice.chain, &t.tx_hash);
+            incoming_keys.insert((ch.clone(), t.output_index));
+            incoming_amounts.insert((ch.clone(), t.output_index), t.amount);
+            if ch.contains("_balance:") {
+                synthetic_hashes.insert(ch);
+            }
+        }
+        // Immutable pre-poll snapshot of synthetic `_balance:` rows (separating live vs reorged rows)
+        // so synthetic timestamp preservation is 100% immune to transfer ordering and mid-loop upserts.
+        let mut pre_snap: std::collections::HashMap<(String, i64), (AtomicAmount, i64)> =
+            std::collections::HashMap::new();
+        let mut pre_reorged: std::collections::HashSet<(String, i64)> =
+            std::collections::HashSet::new();
+        for sh in &synthetic_hashes {
+            let rows = sqlx::query(
+                "SELECT output_index, amount_atomic, observed_at, status FROM payments
+                 WHERE chain = ? AND network = ? AND tx_hash = ? AND invoice_id = ?
+                   AND output_index IN (0, 1)",
+            )
+            .bind(fresh_invoice.chain.as_str())
+            .bind(fresh_invoice.network.as_str())
+            .bind(sh)
+            .bind(&fresh_invoice.id)
+            .fetch_all(&mut *tx)
+            .await?;
+            for r in rows {
+                let idx: i64 = r.try_get("output_index")?;
+                let amt_s: String = r.try_get("amount_atomic")?;
+                let obs: i64 = r.try_get("observed_at")?;
+                let st: String = r.try_get("status")?;
+                if st == "reorged" {
+                    pre_reorged.insert((sh.clone(), idx));
+                } else if let Ok(amt) = AtomicAmount::parse_atomic_str(&amt_s) {
+                    pre_snap.insert((sh.clone(), idx), (amt, obs));
+                }
+            }
+        }
         let mut seen_keys = std::collections::HashSet::with_capacity(transfers.len());
 
         for t in transfers {
             let canon_hash = canonicalize_tx_hash(fresh_invoice.chain, &t.tx_hash);
+
+            // Defense-in-depth: never accept synthetic `manual_*` credits on an already-terminal invoice
+            if canon_hash.starts_with("manual_") && fresh_invoice.status.is_terminal() {
+                warn!(
+                    invoice_id = %fresh_invoice.id,
+                    status = %fresh_invoice.status,
+                    tx_hash = %canon_hash,
+                    "SECURITY: rejected manual_* credit on already-terminal invoice"
+                );
+                continue;
+            }
 
             // Monero "Burning Bug" defense: refuse to credit a duplicate one-time stealth public key P
             if fresh_invoice.chain == Chain::Xmr
@@ -695,12 +829,15 @@ impl Storage {
             let is_synthetic_balance = canon_hash.contains("_balance:");
             if is_synthetic_balance {
                 // Synthetic native EVM balance rows split confirmed (output_index=0) and unconfirmed
-                // delta (output_index=1). Handle roll-up atomically so:
+                // delta (output_index=1). Handle roll-up & split atomically so:
                 // 1) When unconfirmed delta confirms into output_index=0 (no index=1 in this poll),
                 //    delete stale output_index=1 immediately so received_atomic NEVER double-counts!
                 // 2) If prev_bal_0 + prev_bal_1 had ALREADY reached `min_required` before expiry
                 //    (e.g. 1-wei confirmed dust + timely full top-up on index=1), preserve index=1's
-                //    earlier `observed_at` when rolling into index=0 instead of bumping to `now_ts`.
+                //    earlier `observed_at` when rolling into index=0 AND never let post-expiry dust
+                //    overwrite `observed_at` on index=1.
+                // 3) If an already-sufficient unconfirmed `output_index=0` splits into confirmed
+                //    `output_index=0` + unconfirmed `output_index=1`, carry `prev_obs` onto `output_index=1`.
                 let eff_tol = match fresh_invoice.address_mode {
                     AddressMode::TreasuryAmount => 0,
                     AddressMode::Derived => tolerance_bps,
@@ -708,58 +845,53 @@ impl Storage {
                 let min_required = fresh_invoice
                     .expected_atomic
                     .min_accepted_with_tolerance(eff_tol);
-                let prev_row_0 = sqlx::query(
-                    "SELECT amount_atomic, observed_at FROM payments
-                     WHERE chain = ? AND network = ? AND tx_hash = ? AND output_index = ? AND invoice_id = ?",
-                )
-                .bind(fresh_invoice.chain.as_str())
-                .bind(fresh_invoice.network.as_str())
-                .bind(&canon_hash)
-                .bind(t.output_index)
-                .bind(&fresh_invoice.id)
-                .fetch_optional(&mut *tx)
-                .await?;
-
+                let key = (canon_hash.clone(), t.output_index);
                 let mut effective_observed_at = now_ts;
                 let mut overwrite_observed_at = false;
 
-                if let Some(r0) = prev_row_0 {
-                    let prev_amt_s: String = r0.try_get("amount_atomic")?;
-                    if let Ok(prev_amt) = AtomicAmount::parse_atomic_str(&prev_amt_s)
-                        && prev_amt < min_required
-                        && t.amount != prev_amt
-                    {
-                        overwrite_observed_at = true;
-                        if t.output_index == 0 {
-                            let prev_row_1 = sqlx::query(
-                                "SELECT amount_atomic, observed_at FROM payments
-                                 WHERE chain = ? AND network = ? AND tx_hash = ? AND output_index = 1
-                                   AND invoice_id = ? AND status != 'reorged'",
-                            )
-                            .bind(fresh_invoice.chain.as_str())
-                            .bind(fresh_invoice.network.as_str())
-                            .bind(&canon_hash)
-                            .bind(&fresh_invoice.id)
-                            .fetch_optional(&mut *tx)
-                            .await?;
-                            if let Some(r1) = prev_row_1 {
-                                let p1_amt_s: String = r1.try_get("amount_atomic")?;
-                                let p1_obs: i64 = r1.try_get("observed_at")?;
-                                if let Ok(p1_amt) = AtomicAmount::parse_atomic_str(&p1_amt_s)
-                                    && prev_amt.saturating_add(p1_amt) >= min_required
-                                    && t.amount >= min_required
-                                {
-                                    effective_observed_at = p1_obs;
-                                }
+                if pre_reorged.contains(&key) {
+                    // Reviving a previously reorged synthetic row MUST stamp fresh `now_ts`
+                    overwrite_observed_at = true;
+                } else if let Some(&(prev_amt, prev_obs)) = pre_snap.get(&key) {
+                    if t.output_index == 0 {
+                        if prev_amt < min_required && t.amount != prev_amt {
+                            overwrite_observed_at = true;
+                            if let Some(&(p1_amt, p1_obs)) =
+                                pre_snap.get(&(canon_hash.clone(), 1))
+                                && prev_amt.saturating_add(p1_amt) >= min_required
+                            {
+                                // Preserve the earlier completion timestamp across both partial
+                                // and full confirmation roll-ups of an already-sufficient combined balance.
+                                effective_observed_at = prev_obs.max(p1_obs);
                             }
                         }
+                    } else if t.output_index == 1 && t.amount != prev_amt {
+                        // Compare pre-poll combined balance (`pre_bal_0 + prev_bal_1`) against min_required
+                        // so neither a 1-block safe_block dip nor post-expiry dust can corrupt observed_at.
+                        let pre_bal_0 = pre_snap
+                            .get(&(canon_hash.clone(), 0))
+                            .map(|(a, _)| *a)
+                            .unwrap_or(AtomicAmount::ZERO);
+                        if pre_bal_0.saturating_add(prev_amt) < min_required {
+                            overwrite_observed_at = true;
+                        }
                     }
+                } else if t.output_index == 1
+                    && let Some(&(pre_bal_0, pre_obs_0)) = pre_snap.get(&(canon_hash.clone(), 0))
+                    && pre_bal_0 >= min_required
+                    && incoming_amounts
+                        .get(&(canon_hash.clone(), 0))
+                        .is_some_and(|&inc_0| inc_0 < pre_bal_0)
+                {
+                    // Previously sufficient `output_index = 0` split into confirmed index=0 + unconfirmed index=1
+                    // (order-independent via pre-poll snapshot).
+                    effective_observed_at = pre_obs_0;
                 }
 
                 // If output_index=0 is reported without an output_index=1 unconfirmed delta in this poll,
                 // retire any old output_index=1 row immediately so received_atomic never double-counts.
                 if t.output_index == 0
-                    && !seen_keys.contains(&(canon_hash.clone(), 1))
+                    && !incoming_keys.contains(&(canon_hash.clone(), 1))
                 {
                     sqlx::query(
                         "DELETE FROM payments
@@ -856,11 +988,11 @@ impl Storage {
         }
 
         // Reorg safeguard: if an authoritative scan no longer sees a previously unconfirmed tx for >= 120s
-        // (or a recently observed confirmed partial payment on a non-terminal Underpaid invoice within 1h reorg depth),
-        // mark it reorged (excluding sim_/manual_ entries).
+        // (or a recently observed confirmed partial payment on a non-terminal invoice within 1h reorg depth
+        // and inside the scan's block window), mark it reorged (excluding sim_/manual_ entries).
         if authoritative_scan && !fresh_invoice.status.is_terminal() {
             let existing = sqlx::query(
-                "SELECT id, tx_hash, output_index, status, observed_at, updated_at FROM payments
+                "SELECT id, tx_hash, output_index, block_height, status, observed_at, updated_at FROM payments
                  WHERE invoice_id = ? AND status IN ('detected', 'confirming', 'confirmed')",
             )
             .bind(&fresh_invoice.id)
@@ -871,6 +1003,7 @@ impl Storage {
                 let pay_id: String = row.try_get("id")?;
                 let tx_hash: String = row.try_get("tx_hash")?;
                 let output_index: i64 = row.try_get("output_index")?;
+                let block_height: Option<i64> = row.try_get("block_height")?;
                 let status_s: String = row.try_get("status")?;
                 let observed_at: i64 = row.try_get("observed_at")?;
                 let last_upd: i64 = row.try_get("updated_at")?;
@@ -880,10 +1013,14 @@ impl Storage {
                 let canon_existing = canonicalize_tx_hash(fresh_invoice.chain, &tx_hash);
                 let vanished = !seen_keys.contains(&(canon_existing, output_index));
                 let should_reorg = if status_s == "confirmed" {
-                    // Reorg recent confirmed partial payments on untruncated block-range chains (EVM/XMR)
-                    // for ANY non-terminal invoice (not just Underpaid, so a second unconfirmed tx moving
-                    // the invoice to Confirming/Expired/Cancelled cannot freeze a ghost reorged partial payment).
+                    // Never mark a confirmed payment as reorged if its block_height predates the scan's
+                    // lower bound (e.g. truncated lookback window or historical admin_reconcile_tx).
+                    let older_than_scan_window = match (block_height, scan_floor_height) {
+                        (Some(bh), Some(floor)) if bh >= 0 => (bh as u64) < floor,
+                        _ => false,
+                    };
                     vanished
+                        && !older_than_scan_window
                         && (fresh_invoice.chain.is_evm() || fresh_invoice.chain == Chain::Xmr)
                         && now_ts - last_upd >= 180
                         && now_ts - observed_at <= 3600
@@ -1032,6 +1169,218 @@ impl Storage {
 
         tx.commit().await?;
         Ok((updated, eval.event))
+    }
+
+    /// Atomically force-resolves a non-terminal invoice inside a single `BEGIN IMMEDIATE` write lock
+    /// so concurrent force-resolve clicks or racing watcher confirmations can never double-credit
+    /// `confirmed_atomic` or manufacture phantom overpayments eligible for refunds.
+    pub async fn force_resolve_invoice(
+        &self,
+        network: Network,
+        invoice_id: &str,
+        reason: &str,
+        explicit_amount: Option<&str>,
+        now_ts: i64,
+        tolerance_bps: u32,
+    ) -> Result<ForceResolveOutcome, sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(fresh_row) =
+            sqlx::query("SELECT * FROM invoices WHERE id = ? AND network = ?")
+                .bind(invoice_id)
+                .bind(network.as_str())
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(ForceResolveOutcome::NotFound);
+        };
+        let fresh_invoice = row_to_invoice(fresh_row)?;
+        if fresh_invoice.status.is_terminal() {
+            return Ok(ForceResolveOutcome::Conflict(format!(
+                "invoice {invoice_id} is already in terminal status {}",
+                fresh_invoice.status
+            )));
+        }
+
+        let credit_amount = match explicit_amount {
+            Some(s) if !s.trim().is_empty() => {
+                match AtomicAmount::parse_decimal_ceil(s, fresh_invoice.decimals) {
+                    Ok(amt) => amt,
+                    Err(e) => return Ok(ForceResolveOutcome::BadRequest(e.to_string())),
+                }
+            }
+            _ => AtomicAmount(
+                fresh_invoice
+                    .expected_atomic
+                    .0
+                    .saturating_sub(fresh_invoice.confirmed_atomic.0)
+                    .max(1),
+            ),
+        };
+
+        let pay_id = Uuid::new_v4().to_string();
+        let manual_tx_hash = format!("manual_{}", Uuid::new_v4().simple());
+        let reason_trunc: String = reason.chars().take(128).collect();
+        sqlx::query(
+            "INSERT INTO payments (
+                id, invoice_id, chain, network, tx_hash, output_index,
+                amount_atomic, block_height, block_hash, confirmations, status,
+                observed_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, 'confirmed', ?, ?)",
+        )
+        .bind(&pay_id)
+        .bind(&fresh_invoice.id)
+        .bind(fresh_invoice.chain.as_str())
+        .bind(fresh_invoice.network.as_str())
+        .bind(&manual_tx_hash)
+        .bind(credit_amount.to_string())
+        .bind(&reason_trunc)
+        .bind(fresh_invoice.required_confirmations as i64)
+        .bind(now_ts)
+        .bind(now_ts)
+        .execute(&mut *tx)
+        .await?;
+
+        let pay_rows =
+            sqlx::query("SELECT * FROM payments WHERE invoice_id = ? ORDER BY observed_at ASC")
+                .bind(&fresh_invoice.id)
+                .fetch_all(&mut *tx)
+                .await?;
+        let payments: Vec<PaymentRecord> = pay_rows
+            .into_iter()
+            .map(row_to_payment)
+            .collect::<Result<_, _>>()?;
+
+        let eval =
+            crate::domain::evaluate_invoice_state(&fresh_invoice, &payments, now_ts, tolerance_bps);
+        let mut updated = fresh_invoice.clone();
+        updated.status = eval.new_status;
+        updated.received_atomic = eval.received_atomic;
+        updated.confirmed_atomic = eval.confirmed_atomic;
+        updated.current_confirmations = eval.current_confirmations;
+        updated.updated_at = now_ts;
+
+        sqlx::query(
+            "UPDATE invoices
+             SET status = ?, received_atomic = ?, confirmed_atomic = ?,
+                 current_confirmations = ?, updated_at = ?
+             WHERE id = ? AND network = ?",
+        )
+        .bind(updated.status.as_str())
+        .bind(updated.received_atomic.to_string())
+        .bind(updated.confirmed_atomic.to_string())
+        .bind(updated.current_confirmations as i64)
+        .bind(now_ts)
+        .bind(&updated.id)
+        .bind(updated.network.as_str())
+        .execute(&mut *tx)
+        .await?;
+
+        if let (Some(event_type), Some(webhook_url)) = (eval.event, updated.webhook_url.as_deref())
+        {
+            let outbox_id = Uuid::new_v4().to_string();
+            let epay_payload = crate::epay::build_epay_notify_payload(&updated);
+            let maybe_outbox = if let Some(epay_p) = epay_payload {
+                if event_type == WebhookEventType::InvoicePaid {
+                    let body = serde_json::to_string(&epay_p)
+                        .map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+                    Some((crate::epay::EPAY_EVENT_TYPE, body))
+                } else {
+                    None
+                }
+            } else {
+                let tx_hashes: Vec<&str> = payments
+                    .iter()
+                    .filter(|p| p.status != PaymentStatus::Reorged)
+                    .map(|p| p.tx_hash.as_str())
+                    .collect();
+                let remaining_atomic = AtomicAmount(
+                    updated
+                        .expected_atomic
+                        .0
+                        .saturating_sub(updated.received_atomic.0),
+                );
+                let overpaid_atomic = AtomicAmount(
+                    updated
+                        .confirmed_atomic
+                        .0
+                        .saturating_sub(updated.expected_atomic.0),
+                );
+                let payload = serde_json::json!({
+                    "event_id": outbox_id,
+                    "event_type": event_type.as_str(),
+                    "timestamp": now_ts,
+                    "invoice": {
+                        "id": updated.id,
+                        "external_id": updated.external_id,
+                        "network": updated.network.as_str(),
+                        "chain": updated.chain.as_str(),
+                        "chain_network": updated.network.chain_network_label(updated.chain),
+                        "asset": updated.asset,
+                        "status": updated.status.as_str(),
+                        "expected_amount": updated.expected_atomic.format_decimal(updated.decimals),
+                        "received_amount": updated.received_atomic.format_decimal(updated.decimals),
+                        "confirmed_amount": updated.confirmed_atomic.format_decimal(updated.decimals),
+                        "remaining_amount": remaining_atomic.format_decimal(updated.decimals),
+                        "overpaid_amount": overpaid_atomic.format_decimal(updated.decimals),
+                        "is_overpaid": overpaid_atomic.0 > 0,
+                        "fiat_currency": updated.fiat_currency,
+                        "fiat_amount": updated.fiat_amount,
+                        "locked_rate": updated.locked_rate,
+                        "deposit_address": updated.deposit_address,
+                        "confirmations": updated.current_confirmations,
+                        "required_confirmations": updated.required_confirmations,
+                        "return_url": updated.return_url,
+                        "metadata": updated.metadata,
+                        "tx_hashes": tx_hashes,
+                    }
+                });
+                Some((event_type.as_str(), payload.to_string()))
+            };
+
+            if let Some((outbox_event_type, payload_str)) = maybe_outbox {
+                sqlx::query(
+                    "INSERT INTO webhook_outbox (
+                        id, invoice_id, webhook_url, event_type, payload_json,
+                        status, attempts, next_retry_at, created_at, updated_at
+                     ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)",
+                )
+                .bind(&outbox_id)
+                .bind(&updated.id)
+                .bind(webhook_url)
+                .bind(outbox_event_type)
+                .bind(payload_str)
+                .bind(now_ts)
+                .bind(now_ts)
+                .bind(now_ts)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        let audit_id = Uuid::new_v4().to_string();
+        let audit_details = serde_json::json!({
+            "reason": reason,
+            "credit_atomic": credit_amount.to_string(),
+            "new_status": updated.status.as_str(),
+            "manual_tx_hash": manual_tx_hash,
+        });
+        sqlx::query(
+            "INSERT INTO audit_logs (id, invoice_id, action, details_json, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&audit_id)
+        .bind(&updated.id)
+        .bind("force_resolve")
+        .bind(audit_details.to_string())
+        .bind(now_ts)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(ForceResolveOutcome::Resolved {
+            invoice: Box::new(updated),
+            event: eval.event,
+            credit_amount,
+        })
     }
 
     pub async fn find_payment_owner(
@@ -1237,30 +1586,23 @@ impl Storage {
 
         let mut claimed = Vec::with_capacity(candidate_ids.len());
         for id in &candidate_ids {
-            sqlx::query(
+            if let Some(row) = sqlx::query(
                 "UPDATE webhook_outbox
                  SET lease_token = ?, lease_until = ?, updated_at = ?
                  WHERE id = ? AND status = 'pending'
-                   AND (lease_until IS NULL OR lease_until <= ?)",
+                   AND (lease_until IS NULL OR lease_until <= ?)
+                 RETURNING *",
             )
             .bind(&lease_token)
             .bind(lease_until)
             .bind(now_ts)
             .bind(id)
             .bind(now_ts)
-            .execute(&mut *tx)
-            .await?;
-        }
-        let rows = sqlx::query(
-            "SELECT * FROM webhook_outbox
-             WHERE lease_token = ?
-             ORDER BY CASE WHEN attempts = 0 THEN 0 ELSE 1 END ASC, next_retry_at ASC",
-        )
-        .bind(&lease_token)
-        .fetch_all(&mut *tx)
-        .await?;
-        for r in rows {
-            claimed.push(row_to_outbox(r)?);
+            .fetch_optional(&mut *tx)
+            .await?
+            {
+                claimed.push(row_to_outbox(row)?);
+            }
         }
         tx.commit().await?;
         Ok(claimed)
@@ -1586,20 +1928,34 @@ impl Storage {
         now_ts: i64,
     ) -> Result<Result<Option<Invoice>, String>, sqlx::Error> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if refund_tx_hash.is_some() {
-            let active_refund: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM payouts
+        if let Some(new_hash) = refund_tx_hash {
+            let active_or_confirmed_refund: Option<(String, String)> = sqlx::query_as(
+                "SELECT id, status FROM payouts
                  WHERE network = ? AND invoice_id = ? AND kind = 'refund'
-                   AND status IN ('pending_approval', 'approved', 'leased', 'broadcasted', 'broadcast_uncertain')
+                   AND status IN ('pending_approval', 'approved', 'leased', 'broadcasted', 'broadcast_uncertain', 'confirmed')
                  LIMIT 1",
             )
             .bind(network.as_str())
             .bind(invoice_id)
             .fetch_optional(&mut *tx)
             .await?;
-            if let Some(pid) = active_refund {
+            if let Some((pid, st)) = active_or_confirmed_refund {
                 return Ok(Err(format!(
-                    "cannot record manual refund_tx_hash while automated refund payout {pid} is still active; reject/cancel it first"
+                    "cannot record manual refund_tx_hash while automated refund payout {pid} is in status {st}"
+                )));
+            }
+            let existing_hash: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT refund_tx_hash FROM invoices WHERE id = ? AND network = ?",
+            )
+            .bind(invoice_id)
+            .bind(network.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(Some(prev_hash)) = existing_hash
+                && prev_hash != new_hash
+            {
+                return Ok(Err(format!(
+                    "invoice {invoice_id} already has an authoritative refund_tx_hash recorded ({prev_hash})"
                 )));
             }
         }
@@ -1607,7 +1963,7 @@ impl Storage {
         // so updating an exception note can never erase the double-refund guard.
         let res = sqlx::query(
             "UPDATE invoices
-             SET resolved_at = ?, resolved_note = ?, refund_tx_hash = COALESCE(?, refund_tx_hash), updated_at = ?
+             SET resolved_at = ?, resolved_note = ?, refund_tx_hash = COALESCE(refund_tx_hash, ?), updated_at = ?
              WHERE id = ? AND network = ?",
         )
         .bind(now_ts)
@@ -2029,7 +2385,7 @@ impl Storage {
             payout.amount_atomic,
             daily_chain_dec,
             daily_asset_dec,
-            false,
+            network == Network::Mainnet,
         ) {
             return Ok(Err(v.to_string()));
         }
@@ -2288,6 +2644,7 @@ impl Storage {
             }
         }
 
+        payout.asset = payout.asset.trim().to_ascii_uppercase();
         // Admin-privileged Refund/Sweep payouts only count approved/executed spend so a compromised
         // merchant API key flooding unapproved `pending_approval` withdrawals cannot lock out refunds/sweeps.
         let count_approved_only = payout.kind != PayoutKind::Withdrawal;
@@ -2312,7 +2669,7 @@ impl Storage {
             payout.amount_atomic,
             daily_chain_dec,
             daily_asset_dec,
-            false,
+            payout.network == Network::Mainnet,
         ) {
             Ok(o) => o,
             Err(v) => return Ok(Err(v.to_string())),
@@ -2454,7 +2811,7 @@ impl Storage {
             payout.amount_atomic,
             daily_chain_dec,
             daily_asset_dec,
-            false,
+            network == Network::Mainnet,
         ) {
             return Ok(Err(format!("payout policy violation on requeue: {v}")));
         }
@@ -3053,25 +3410,37 @@ async fn sum_rolling_24h_spend_both_decimal(
     approved_only: bool,
     exclude_payout_id: Option<&str>,
 ) -> Result<(Decimal, Decimal), sqlx::Error> {
-    let statuses = if approved_only {
-        "('approved', 'leased', 'broadcasted', 'broadcast_uncertain', 'confirmed')"
+    let timed_statuses = if approved_only {
+        "('broadcasted', 'broadcast_uncertain', 'confirmed')"
     } else {
-        "('pending_approval', 'approved', 'leased', 'broadcasted', 'broadcast_uncertain', 'confirmed')"
+        "('pending_approval', 'broadcasted', 'broadcast_uncertain', 'confirmed')"
     };
+    let asset_up = asset.trim().to_ascii_uppercase();
 
     // Always include still-unexecuted in-flight `'approved'` / `'leased'` payouts regardless of
     // how long ago they were approved, AND anchor broadcasted/confirmed payouts to `broadcasted_at`
     // so an aged approval broadcasting after 24h cannot drop out of the rolling window 1 second later.
+    // Split via UNION ALL so SQLite uses `idx_payouts_rolling_spend` with a time-bounded range seek
+    // instead of scanning all historical confirmed payouts while holding BEGIN IMMEDIATE.
     let sql = format!(
         "SELECT chain, amount_atomic, decimals FROM payouts
-         WHERE network = ? AND UPPER(TRIM(asset)) = UPPER(TRIM(?))
-           AND status IN {statuses}
-           AND (status IN ('approved', 'leased') OR COALESCE(broadcasted_at, approved_at, created_at) >= ?)
+         WHERE network = ? AND asset = ?
+           AND status IN ('approved', 'leased')
+           AND (? IS NULL OR id != ?)
+         UNION ALL
+         SELECT chain, amount_atomic, decimals FROM payouts
+         WHERE network = ? AND asset = ?
+           AND status IN {timed_statuses}
+           AND COALESCE(broadcasted_at, approved_at, created_at) >= ?
            AND (? IS NULL OR id != ?)"
     );
     let rows = sqlx::query(&sql)
         .bind(network.as_str())
-        .bind(asset)
+        .bind(&asset_up)
+        .bind(exclude_payout_id)
+        .bind(exclude_payout_id)
+        .bind(network.as_str())
+        .bind(&asset_up)
         .bind(since_ts)
         .bind(exclude_payout_id)
         .bind(exclude_payout_id)
@@ -3184,7 +3553,74 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "007_adversarial_hardening",
         include_str!("../migrations/007_adversarial_hardening.sql"),
     ),
+    (
+        "008_round3_security_hardening",
+        include_str!("../migrations/008_round3_security_hardening.sql"),
+    ),
 ];
+
+async fn insert_invoice_conn(
+    conn: &mut sqlx::SqliteConnection,
+    inv: &Invoice,
+) -> Result<(), sqlx::Error> {
+    let metadata_str = inv
+        .metadata
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+
+    sqlx::query(
+        "INSERT INTO invoices (
+            id, idempotency_key, external_id, network, chain, asset, contract, decimals,
+            fiat_currency, fiat_amount, locked_rate, expected_atomic, received_atomic, confirmed_atomic,
+            deposit_address, watch_address, payment_ref, payment_uri, sol_mode, address_mode, derivation_index,
+            required_confirmations, current_confirmations, status, webhook_url, return_url, metadata_json,
+            cancelled_at, expires_at, watch_until, created_at, updated_at
+         ) VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?
+         )",
+    )
+    .bind(&inv.id)
+    .bind(&inv.idempotency_key)
+    .bind(&inv.external_id)
+    .bind(inv.network.as_str())
+    .bind(inv.chain.as_str())
+    .bind(&inv.asset)
+    .bind(&inv.contract)
+    .bind(i64::from(inv.decimals))
+    .bind(&inv.fiat_currency)
+    .bind(&inv.fiat_amount)
+    .bind(&inv.locked_rate)
+    .bind(inv.expected_atomic.to_string())
+    .bind(inv.received_atomic.to_string())
+    .bind(inv.confirmed_atomic.to_string())
+    .bind(&inv.deposit_address)
+    .bind(&inv.watch_address)
+    .bind(&inv.payment_ref)
+    .bind(&inv.payment_uri)
+    .bind(inv.sol_mode.map(|m| m.as_str()))
+    .bind(inv.address_mode.as_str())
+    .bind(inv.derivation_index)
+    .bind(inv.required_confirmations as i64)
+    .bind(inv.current_confirmations as i64)
+    .bind(inv.status.as_str())
+    .bind(&inv.webhook_url)
+    .bind(&inv.return_url)
+    .bind(&metadata_str)
+    .bind(inv.cancelled_at)
+    .bind(inv.expires_at)
+    .bind(inv.watch_until)
+    .bind(inv.created_at)
+    .bind(inv.updated_at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
 
 async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -3196,26 +3632,74 @@ async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    for &(version, sql) in MIGRATIONS {
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let applied: Option<String> =
-            sqlx::query_scalar("SELECT version FROM _rivo_migrations WHERE version = ?")
-                .bind(version)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if applied.is_some() {
-            tx.commit().await?;
-            continue;
+    let mut conn = pool.acquire().await?;
+    let mut fk_disabled = false;
+    let res: Result<(), sqlx::Error> = async {
+        for &(version, sql) in MIGRATIONS {
+            let applied_fast: Option<String> =
+                sqlx::query_scalar("SELECT version FROM _rivo_migrations WHERE version = ?")
+                    .bind(version)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if applied_fast.is_some() {
+                continue;
+            }
+            // SQLite requires `PRAGMA foreign_keys = OFF` outside a transaction before table-rebuild
+            // migrations (`DROP TABLE` + `RENAME TO`), followed by `PRAGMA foreign_key_check`.
+            if !fk_disabled {
+                sqlx::query("PRAGMA foreign_keys = OFF")
+                    .execute(&mut *conn)
+                    .await?;
+                fk_disabled = true;
+            }
+            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+            let tx_res: Result<(), sqlx::Error> = async {
+                let applied: Option<String> =
+                    sqlx::query_scalar("SELECT version FROM _rivo_migrations WHERE version = ?")
+                        .bind(version)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                if applied.is_some() {
+                    return Ok(());
+                }
+                sqlx::raw_sql(sql).execute(&mut *conn).await?;
+                let fk_violations = sqlx::query("PRAGMA foreign_key_check")
+                    .fetch_all(&mut *conn)
+                    .await?;
+                if !fk_violations.is_empty() {
+                    return Err(sqlx::Error::Protocol(format!(
+                        "migration {version} failed PRAGMA foreign_key_check ({} violation(s))",
+                        fk_violations.len()
+                    )));
+                }
+                sqlx::query("INSERT INTO _rivo_migrations (version, applied_at) VALUES (?, ?)")
+                    .bind(version)
+                    .bind(chrono::Utc::now().timestamp())
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            }
+            .await;
+            match tx_res {
+                Ok(()) => {
+                    sqlx::query("COMMIT").execute(&mut *conn).await?;
+                }
+                Err(e) => {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    return Err(e);
+                }
+            }
         }
-        sqlx::raw_sql(sql).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO _rivo_migrations (version, applied_at) VALUES (?, ?)")
-            .bind(version)
-            .bind(chrono::Utc::now().timestamp())
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
+        Ok(())
     }
-    Ok(())
+    .await;
+
+    if fk_disabled {
+        let _ = sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut *conn)
+            .await;
+    }
+    res
 }
 
 fn decode_domain<T, E: std::fmt::Display>(res: Result<T, E>) -> Result<T, sqlx::Error> {
@@ -4453,5 +4937,508 @@ mod tests {
             cap_err.contains("daily cap"),
             "aged payout broadcasted 1s ago must still count against rolling 24h cap, got: {cap_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn round3_storage_and_state_machine_security_regressions() {
+        let db = Storage::connect(":memory:").await.unwrap();
+        let make_invoice = |id: &str, addr: &str| Invoice {
+            id: id.into(),
+            idempotency_key: None,
+            external_id: None,
+            network: Network::Testnet,
+            chain: Chain::Eth,
+            asset: "USDT".into(),
+            contract: Some("0xdac17f958d2ee523a2206206994597c13d831ec7".into()),
+            decimals: 6,
+            fiat_currency: Some("USD".into()),
+            fiat_amount: Some("10".into()),
+            locked_rate: Some("1".into()),
+            expected_atomic: AtomicAmount(10_000_000),
+            received_atomic: AtomicAmount::ZERO,
+            confirmed_atomic: AtomicAmount::ZERO,
+            deposit_address: addr.into(),
+            watch_address: addr.into(),
+            payment_ref: None,
+            payment_uri: format!("ethereum:{addr}"),
+            sol_mode: None,
+            address_mode: AddressMode::Derived,
+            derivation_index: Some(1),
+            required_confirmations: 6,
+            current_confirmations: 0,
+            status: InvoiceStatus::Pending,
+            webhook_url: None,
+            return_url: None,
+            metadata: None,
+            resolved_at: None,
+            resolved_note: None,
+            refund_tx_hash: None,
+            cancelled_at: None,
+            expires_at: 1000,
+            watch_until: 5000,
+            created_at: 100,
+            updated_at: 100,
+        };
+
+        // 1. Native EVM synthetic balance: repeated polls with BOTH output_index=0 and output_index=1
+        //    must NEVER delete output_index=1 or bump its pre-expiry observed_at past expires_at!
+        let mut eth_inv = make_invoice("inv_r3_evm_dust", "0xdeadbeef00000000000000000000000000000001");
+        eth_inv.chain = Chain::Eth;
+        eth_inv.asset = "ETH".into();
+        eth_inv.contract = None;
+        eth_inv.decimals = 18;
+        eth_inv.expected_atomic = AtomicAmount(1_000_000_000_000_000_000);
+        eth_inv.required_confirmations = 6;
+        eth_inv.expires_at = 1000;
+        eth_inv.watch_until = 5000;
+        db.insert_invoice(&eth_inv).await.unwrap();
+        let bal_hash = "eth_balance:0xdeadbeef00000000000000000000000000000001".to_string();
+
+        // t=500: 1-wei confirmed dust
+        let (eth_inv, _) = db
+            .apply_observations_and_transition(
+                &eth_inv,
+                &[ObservedTransfer {
+                    tx_hash: bal_hash.clone(),
+                    output_index: 0,
+                    amount: AtomicAmount(1),
+                    block_height: Some(100),
+                    block_hash: None,
+                    confirmations: 6,
+                    is_confirmed: true,
+                    stealth_key: None,
+                }],
+                true,
+                500,
+                50,
+            )
+            .await
+            .unwrap();
+        // t=950 (before expires_at=1000): customer pays 1 ETH (unconfirmed output_index=1)
+        let (eth_inv, _) = db
+            .apply_observations_and_transition(
+                &eth_inv,
+                &[
+                    ObservedTransfer {
+                        tx_hash: bal_hash.clone(),
+                        output_index: 0,
+                        amount: AtomicAmount(1),
+                        block_height: Some(101),
+                        block_hash: None,
+                        confirmations: 6,
+                        is_confirmed: true,
+                        stealth_key: None,
+                    },
+                    ObservedTransfer {
+                        tx_hash: bal_hash.clone(),
+                        output_index: 1,
+                        amount: AtomicAmount(1_000_000_000_000_000_000),
+                        block_height: Some(101),
+                        block_hash: None,
+                        confirmations: 1,
+                        is_confirmed: false,
+                        stealth_key: None,
+                    },
+                ],
+                true,
+                950,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(eth_inv.status, InvoiceStatus::Confirming);
+
+        // t=1010 (AFTER expires_at=1000): poll repeats with BOTH index=0 and index=1 + 1-wei extra dust!
+        let (eth_inv, _) = db
+            .apply_observations_and_transition(
+                &eth_inv,
+                &[
+                    ObservedTransfer {
+                        tx_hash: bal_hash.clone(),
+                        output_index: 0,
+                        amount: AtomicAmount(1),
+                        block_height: Some(102),
+                        block_hash: None,
+                        confirmations: 6,
+                        is_confirmed: true,
+                        stealth_key: None,
+                    },
+                    ObservedTransfer {
+                        tx_hash: bal_hash.clone(),
+                        output_index: 1,
+                        amount: AtomicAmount(1_000_000_000_000_000_001),
+                        block_height: Some(102),
+                        block_hash: None,
+                        confirmations: 1,
+                        is_confirmed: false,
+                        stealth_key: None,
+                    },
+                ],
+                true,
+                1010,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            eth_inv.status,
+            InvoiceStatus::Confirming,
+            "repeated polls + post-expiry dust must NOT overwrite output_index=1 observed_at or flip to Expired"
+        );
+        // t=1050: rolls up into confirmed output_index=0 -> MUST settle Paid (not LatePaid!)
+        let (eth_inv, ev) = db
+            .apply_observations_and_transition(
+                &eth_inv,
+                &[ObservedTransfer {
+                    tx_hash: bal_hash,
+                    output_index: 0,
+                    amount: AtomicAmount(1_000_000_000_000_000_002),
+                    block_height: Some(108),
+                    block_hash: None,
+                    confirmations: 6,
+                    is_confirmed: true,
+                    stealth_key: None,
+                }],
+                true,
+                1050,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(eth_inv.status, InvoiceStatus::Paid);
+        assert_eq!(ev, Some(WebhookEventType::InvoicePaid));
+
+        // 2. Concurrent force_resolve_invoice cannot double-credit confirmed_atomic
+        let mut fr_inv = make_invoice("inv_r3_force", "0xdeadbeef00000000000000000000000000000002");
+        fr_inv.derivation_index = Some(2);
+        db.insert_invoice(&fr_inv).await.unwrap();
+        let (r1, r2) = tokio::join!(
+            db.force_resolve_invoice(Network::Testnet, &fr_inv.id, "manual wire", None, 200, 50),
+            db.force_resolve_invoice(Network::Testnet, &fr_inv.id, "manual wire dup", None, 200, 50),
+        );
+        let outcomes = [r1.unwrap(), r2.unwrap()];
+        let resolved_cnt = outcomes
+            .iter()
+            .filter(|o| matches!(o, ForceResolveOutcome::Resolved { .. }))
+            .count();
+        let conflict_cnt = outcomes
+            .iter()
+            .filter(|o| matches!(o, ForceResolveOutcome::Conflict(_)))
+            .count();
+        assert_eq!(resolved_cnt, 1);
+        assert_eq!(conflict_cnt, 1);
+        let reloaded = db.get_invoice(&fr_inv.id).await.unwrap().unwrap();
+        assert_eq!(reloaded.status, InvoiceStatus::Paid);
+        assert_eq!(reloaded.confirmed_atomic, reloaded.expected_atomic);
+
+        // 3. scan_floor_height prevents confirmed partial payment older than lookback from being marked reorged
+        let mut part_inv = make_invoice("inv_r3_part", "0xdeadbeef00000000000000000000000000000003");
+        part_inv.derivation_index = Some(3);
+        part_inv.expected_atomic = AtomicAmount(10_000_000);
+        part_inv.expires_at = 50_000;
+        part_inv.watch_until = 60_000;
+        db.insert_invoice(&part_inv).await.unwrap();
+        let (part_inv, _) = db
+            .apply_observations_and_transition(
+                &part_inv,
+                &[ObservedTransfer {
+                    tx_hash: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .into(),
+                    output_index: 0,
+                    amount: AtomicAmount(5_000_000),
+                    block_height: Some(1000),
+                    block_hash: None,
+                    confirmations: 10,
+                    is_confirmed: true,
+                    stealth_key: None,
+                }],
+                false,
+                10_000,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(part_inv.confirmed_atomic, AtomicAmount(5_000_000));
+        let (part_inv, _) = db
+            .apply_observations_and_transition_with_scan_floor(
+                &part_inv,
+                &[],
+                true,
+                Some(5000),
+                10_300,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            part_inv.confirmed_atomic,
+            AtomicAmount(5_000_000),
+            "confirmed payment at block 1000 < scan_floor 5000 must NOT be marked reorged"
+        );
+
+        // 4. Per-network idempotency_key isolation across Testnet & Mainnet in a shared DB
+        let mut t_inv = make_invoice("inv_r3_net_t", "0xdeadbeef00000000000000000000000000000004");
+        t_inv.derivation_index = Some(4);
+        t_inv.network = Network::Testnet;
+        t_inv.idempotency_key = Some("shared-idem-key".into());
+        let mut m_inv = make_invoice("inv_r3_net_m", "0xdeadbeef00000000000000000000000000000005");
+        m_inv.derivation_index = Some(4);
+        m_inv.network = Network::Mainnet;
+        m_inv.idempotency_key = Some("shared-idem-key".into());
+        db.insert_invoice(&t_inv).await.unwrap();
+        db.insert_invoice(&m_inv).await.unwrap();
+
+        // 5. resolve_exception refuses to overwrite an existing refund_tx_hash
+        db.resolve_exception(
+            Network::Testnet,
+            &part_inv.id,
+            "initial refund",
+            Some("0xreal_refund_hash"),
+            10_400,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let overwrite_err = db
+            .resolve_exception(
+                Network::Testnet,
+                &part_inv.id,
+                "attempted overwrite",
+                Some("0xfake_refund_hash"),
+                10_500,
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(overwrite_err.contains("already has an authoritative refund_tx_hash"));
+        assert_eq!(
+            db.get_invoice(&part_inv.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .refund_tx_hash
+                .as_deref(),
+            Some("0xreal_refund_hash")
+        );
+
+        // 6. Mainnet gateway enforces explicit per-asset caps (omitted asset fails closed)
+        let mut mainnet_policy = PayoutPolicy {
+            allowed_chains: vec![Chain::Eth],
+            allowed_kinds: vec![PayoutKind::Withdrawal],
+            ..Default::default()
+        };
+        mainnet_policy
+            .max_single_amount
+            .insert("USDT".into(), "100".into());
+        mainnet_policy
+            .max_daily_amount
+            .insert("USDT".into(), "500".into());
+        let mut uncapped_mainnet = Payout {
+            id: "pay_r3_mainnet_uncapped".into(),
+            idempotency_key: None,
+            external_id: None,
+            invoice_id: None,
+            network: Network::Mainnet,
+            chain: Chain::Eth,
+            asset: "USDC".into(),
+            contract: None,
+            decimals: 6,
+            kind: PayoutKind::Withdrawal,
+            to_address: "0x1111111111111111111111111111111111111111".into(),
+            amount_atomic: AtomicAmount(10_000_000),
+            status: PayoutStatus::PendingApproval,
+            policy_decision: None,
+            approved_by: None,
+            approved_at: None,
+            rejected_reason: None,
+            lease_owner: None,
+            lease_token: None,
+            lease_expires_at: None,
+            tx_hash: None,
+            fee_atomic: None,
+            error_message: None,
+            attempts: 0,
+            webhook_url: None,
+            metadata: None,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        uncapped_mainnet.asset = "USDC".into();
+        let err = db
+            .create_payout_checked(uncapped_mainnet, &mainnet_policy)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err.contains("explicit") || err.contains("cap"),
+            "mainnet omitted-asset payout must be rejected: {err}"
+        );
+
+        // 7. Round 2 regression: idx_invoices_unique_derivation survived migration 008
+        let mut dup_idx_inv =
+            make_invoice("inv_r3_dup_deriv", "0xdeadbeef00000000000000000000000000000099");
+        dup_idx_inv.chain = Chain::Eth;
+        dup_idx_inv.derivation_index = eth_inv.derivation_index; // collides with inv_r3_evm_dust on Testnet ETH
+        assert!(
+            db.insert_invoice(&dup_idx_inv).await.is_err(),
+            "idx_invoices_unique_derivation must still prevent duplicate (network, chain, derivation_index) after migration 008"
+        );
+
+        // 8. Round 2 regression: post-commit release_sol_pool_address / release_treasury_amount_lock
+        //    must NEVER release locks or pool addresses belonging to an already-committed invoice
+        db.import_sol_pool_addresses(
+            Network::Testnet,
+            &[(42, "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk".into())],
+            1000,
+        )
+        .await
+        .unwrap();
+        let (claimed_addr, claimed_idx) = db
+            .claim_sol_pool_address(Network::Testnet, "inv_r3_sol_committed")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed_idx, 42);
+        let mut sol_committed = make_invoice("inv_r3_sol_committed", &claimed_addr);
+        sol_committed.chain = Chain::Sol;
+        sol_committed.asset = "SOL".into();
+        sol_committed.contract = None;
+        sol_committed.decimals = 9;
+        sol_committed.derivation_index = Some(42);
+        sol_committed.sol_mode = Some(SolMode::Derived);
+        db.insert_invoice(&sol_committed).await.unwrap();
+        // Simulate post-commit cancellation guard firing: must NOT release the live pool row!
+        db.release_sol_pool_address("inv_r3_sol_committed")
+            .await
+            .unwrap();
+        assert_eq!(db.sol_pool_stats(Network::Testnet).await.unwrap().available, 0);
+
+        // 9. Round 2 regression: multi-tranche native EVM incremental roll-up across expiry stays Confirming -> Paid
+        let mut tr_inv = make_invoice("inv_r3_tranche", "0xdeadbeef00000000000000000000000000000055");
+        tr_inv.chain = Chain::Eth;
+        tr_inv.asset = "ETH".into();
+        tr_inv.contract = None;
+        tr_inv.decimals = 18;
+        tr_inv.derivation_index = Some(55);
+        tr_inv.expected_atomic = AtomicAmount(1_000_000_000_000_000_000);
+        tr_inv.required_confirmations = 6;
+        tr_inv.expires_at = 1000;
+        tr_inv.watch_until = 5000;
+        db.insert_invoice(&tr_inv).await.unwrap();
+        let tr_hash = "eth_balance:0xdeadbeef00000000000000000000000000000055".to_string();
+        // t=920: full 1.0 ETH arrives unconfirmed across 3 txs (index=0 unconfirmed)
+        let (tr_inv, _) = db
+            .apply_observations_and_transition(
+                &tr_inv,
+                &[ObservedTransfer {
+                    tx_hash: tr_hash.clone(),
+                    output_index: 0,
+                    amount: AtomicAmount(1_000_000_000_000_000_000),
+                    block_height: Some(200),
+                    block_hash: None,
+                    confirmations: 1,
+                    is_confirmed: false,
+                    stealth_key: None,
+                }],
+                true,
+                920,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tr_inv.status, InvoiceStatus::Confirming);
+        // t=1005 (post-expiry): tx1 (0.4 ETH) confirms -> split into index=0 (0.4) + index=1 (0.6)
+        let (tr_inv, _) = db
+            .apply_observations_and_transition(
+                &tr_inv,
+                &[
+                    ObservedTransfer {
+                        tx_hash: tr_hash.clone(),
+                        output_index: 0,
+                        amount: AtomicAmount(400_000_000_000_000_000),
+                        block_height: Some(206),
+                        block_hash: None,
+                        confirmations: 6,
+                        is_confirmed: true,
+                        stealth_key: None,
+                    },
+                    ObservedTransfer {
+                        tx_hash: tr_hash.clone(),
+                        output_index: 1,
+                        amount: AtomicAmount(600_000_000_000_000_000),
+                        block_height: Some(206),
+                        block_hash: None,
+                        confirmations: 1,
+                        is_confirmed: false,
+                        stealth_key: None,
+                    },
+                ],
+                true,
+                1005,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tr_inv.status, InvoiceStatus::Confirming);
+        // t=1015 (post-expiry): tx2 (0.3 ETH) confirms -> incremental roll-up index=0 (0.7) + index=1 (0.3)
+        let (tr_inv, _) = db
+            .apply_observations_and_transition(
+                &tr_inv,
+                &[
+                    ObservedTransfer {
+                        tx_hash: tr_hash.clone(),
+                        output_index: 0,
+                        amount: AtomicAmount(700_000_000_000_000_000),
+                        block_height: Some(207),
+                        block_hash: None,
+                        confirmations: 6,
+                        is_confirmed: true,
+                        stealth_key: None,
+                    },
+                    ObservedTransfer {
+                        tx_hash: tr_hash.clone(),
+                        output_index: 1,
+                        amount: AtomicAmount(300_000_000_000_000_000),
+                        block_height: Some(207),
+                        block_hash: None,
+                        confirmations: 1,
+                        is_confirmed: false,
+                        stealth_key: None,
+                    },
+                ],
+                true,
+                1015,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tr_inv.status,
+            InvoiceStatus::Confirming,
+            "incremental confirmation roll-up of timely multi-tranche payment must NOT flip to Expired"
+        );
+        // t=1025: tx3 confirms -> settles Paid
+        let (tr_inv, ev) = db
+            .apply_observations_and_transition(
+                &tr_inv,
+                &[ObservedTransfer {
+                    tx_hash: tr_hash,
+                    output_index: 0,
+                    amount: AtomicAmount(1_000_000_000_000_000_000),
+                    block_height: Some(208),
+                    block_hash: None,
+                    confirmations: 6,
+                    is_confirmed: true,
+                    stealth_key: None,
+                }],
+                true,
+                1025,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tr_inv.status, InvoiceStatus::Paid);
+        assert_eq!(ev, Some(WebhookEventType::InvoicePaid));
     }
 }

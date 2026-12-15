@@ -3,8 +3,11 @@ use crate::api::{
     create_invoice_core, resolve_client_ip,
 };
 use crate::config::EpayConfig;
-use crate::domain::{Invoice, InvoiceStatus};
-use crate::security::constant_time_eq;
+use crate::domain::{Invoice, InvoiceStatus, Network};
+use crate::security::{constant_time_eq, parse_http_url};
+use crate::storage::Storage;
+use rust_decimal::Decimal;
+use std::str::FromStr;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -25,6 +28,57 @@ fn epay_order_lock(out_trade_no: &str) -> &'static tokio::sync::Mutex<()> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     out_trade_no.hash(&mut h);
     &stripes[(h.finish() as usize) % stripes.len()]
+}
+
+/// RAII guard that releases a newly reserved `epay_orders` slot if the request is dropped/cancelled
+/// before the invoice or checkout session commits (safe because `release_epay_order_slot` checks
+/// that neither invoice nor session exists before deleting the slot).
+struct EpayOrderSlotGuard {
+    storage: Storage,
+    network: Network,
+    out_trade_no: String,
+    slot_token: String,
+    committed: bool,
+}
+
+impl Drop for EpayOrderSlotGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let storage = self.storage.clone();
+        let network = self.network;
+        let out_trade_no = self.out_trade_no.clone();
+        let slot_token = self.slot_token.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = storage
+                    .release_epay_order_slot(network, &out_trade_no, &slot_token)
+                    .await;
+            });
+        }
+    }
+}
+
+fn validate_epay_basic_params(
+    money: &str,
+    notify_url: Option<&str>,
+    return_url: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
+    let dec = Decimal::from_str(money.trim())
+        .map_err(|_| (StatusCode::BAD_REQUEST, format!("invalid money: {money}")))?;
+    if dec <= Decimal::ZERO {
+        return Err((StatusCode::BAD_REQUEST, "money must be > 0".into()));
+    }
+    if let Some(u) = notify_url {
+        parse_http_url(u)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid notify_url: {e}")))?;
+    }
+    if let Some(u) = return_url {
+        parse_http_url(u)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid return_url: {e}")))?;
+    }
+    Ok(())
 }
 
 pub const EPAY_EVENT_TYPE: &str = "epay.notify";
@@ -356,7 +410,9 @@ async fn create_epay_checkout_session(
 ) -> Result<String, (StatusCode, String)> {
     let (params, pid) = check_epay_signed_auth(state, peer, headers, &raw)?;
     let epay = &state.cfg.epay;
-    if state.rate_limiter.check(&format!("epay:{pid}")).is_err() {
+    let client_ip = resolve_client_ip(peer, headers, &state.cfg.server.trusted_proxies);
+    let ip_bucket = format!("epay_submit:{client_ip}");
+    if state.rate_limiter.check_public(&ip_bucket).is_err() {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             "rate limit exceeded for epay checkout".into(),
@@ -387,6 +443,28 @@ async fn create_epay_checkout_session(
     let notify_url = params.get("notify_url").cloned().filter(|s| !s.is_empty());
     let return_url = params.get("return_url").cloned().filter(|s| !s.is_empty());
     let param = params.get("param").cloned().filter(|s| !s.is_empty());
+    validate_epay_basic_params(&money, notify_url.as_deref(), return_url.as_deref())?;
+
+    // Fast read-only short-circuit when global `epay:{pid}` bucket is already saturated:
+    // avoids acquiring SQLite BEGIN IMMEDIATE write locks twice (INSERT + DELETE) on rejected bursts.
+    if state.rate_limiter.is_limited(&format!("epay:{pid}")).is_some() {
+        let exists = state
+            .storage
+            .find_checkout_session_by_idempotency(
+                state.cfg.server.network,
+                &format!("epay-sess:{out_trade_no}"),
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if !exists {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate limit exceeded for epay checkout".into(),
+            ));
+        }
+    }
 
     let epay_meta = EpayMeta {
         pid: pid.to_string(),
@@ -402,6 +480,13 @@ async fn create_epay_checkout_session(
     // `/submit.php` and `/mapi.php` calls can NEVER race to create duplicate active price locks.
     let now_ts = chrono::Utc::now().timestamp();
     let slot_token = format!("sess:{}", uuid::Uuid::new_v4().simple());
+    let mut slot_guard = EpayOrderSlotGuard {
+        storage: state.storage.clone(),
+        network: state.cfg.server.network,
+        out_trade_no: out_trade_no.clone(),
+        slot_token: slot_token.clone(),
+        committed: true,
+    };
     let reserved_new = match state
         .storage
         .reserve_epay_order_slot(
@@ -413,7 +498,10 @@ async fn create_epay_checkout_session(
         )
         .await
     {
-        Ok(None) => true,
+        Ok(None) => {
+            slot_guard.committed = false;
+            true
+        }
         Ok(Some((existing_kind, _))) if existing_kind == "session" => false,
         Ok(Some((existing_kind, _))) => {
             return Err((
@@ -428,6 +516,19 @@ async fn create_epay_checkout_session(
             ));
         }
     };
+    // Only charge the global `epay:{pid}` bucket when creating a brand-new order so a single buyer
+    // replaying one valid signed `/submit.php` URL cannot exhaust the merchant's global rate limit.
+    if reserved_new && state.rate_limiter.check(&format!("epay:{pid}")).is_err() {
+        let _ = state
+            .storage
+            .release_epay_order_slot(state.cfg.server.network, &out_trade_no, &slot_token)
+            .await;
+        slot_guard.committed = true;
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for epay checkout".into(),
+        ));
+    }
 
     // Legacy backward-compatibility check for orders created before migration 007
     if let Ok(Some(_)) = state
@@ -440,6 +541,7 @@ async fn create_epay_checkout_session(
                 .storage
                 .release_epay_order_slot(state.cfg.server.network, &out_trade_no, &slot_token)
                 .await;
+            slot_guard.committed = true;
         }
         return Err((
             StatusCode::CONFLICT,
@@ -461,13 +563,17 @@ async fn create_epay_checkout_session(
     };
 
     match create_checkout_session_core(state, input).await {
-        Ok((sess, _)) => Ok(sess.id),
+        Ok((sess, _)) => {
+            slot_guard.committed = true;
+            Ok(sess.id)
+        }
         Err(e) => {
             if reserved_new {
                 let _ = state
                     .storage
                     .release_epay_order_slot(state.cfg.server.network, &out_trade_no, &slot_token)
                     .await;
+                slot_guard.committed = true;
             }
             Err((e.status, e.message))
         }
@@ -529,7 +635,9 @@ async fn create_epay_invoice(
 ) -> Result<Invoice, (StatusCode, String)> {
     let (params, pid) = check_epay_signed_auth(state, peer, headers, &raw)?;
     let epay = &state.cfg.epay;
-    if state.rate_limiter.check(&format!("epay:{pid}")).is_err() {
+    let client_ip = resolve_client_ip(peer, headers, &state.cfg.server.trusted_proxies);
+    let ip_bucket = format!("epay_mapi:{client_ip}");
+    if state.rate_limiter.check_public(&ip_bucket).is_err() {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             "rate limit exceeded for epay order creation".into(),
@@ -561,6 +669,7 @@ async fn create_epay_invoice(
     let notify_url = params.get("notify_url").cloned().filter(|s| !s.is_empty());
     let return_url = params.get("return_url").cloned().filter(|s| !s.is_empty());
     let param = params.get("param").cloned().filter(|s| !s.is_empty());
+    validate_epay_basic_params(&money, notify_url.as_deref(), return_url.as_deref())?;
 
     let target = epay
         .channels
@@ -572,6 +681,22 @@ async fn create_epay_invoice(
                 format!("unsupported epay type '{pay_type}'"),
             )
         })?;
+
+    if state.rate_limiter.is_limited(&format!("epay:{pid}")).is_some() {
+        let exists = state
+            .storage
+            .find_invoice_by_idempotency(state.cfg.server.network, &format!("epay:{out_trade_no}"))
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+        if !exists {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate limit exceeded for epay order creation".into(),
+            ));
+        }
+    }
 
     let epay_meta = EpayMeta {
         pid: pid.to_string(),
@@ -599,6 +724,13 @@ async fn create_epay_invoice(
     // Atomically reserve `out_trade_no` in `epay_orders` inside BEGIN IMMEDIATE
     let now_ts = chrono::Utc::now().timestamp();
     let slot_token = format!("inv:{}", uuid::Uuid::new_v4().simple());
+    let mut slot_guard = EpayOrderSlotGuard {
+        storage: state.storage.clone(),
+        network: state.cfg.server.network,
+        out_trade_no: out_trade_no.clone(),
+        slot_token: slot_token.clone(),
+        committed: true,
+    };
     let reserved_new = match state
         .storage
         .reserve_epay_order_slot(
@@ -610,7 +742,10 @@ async fn create_epay_invoice(
         )
         .await
     {
-        Ok(None) => true,
+        Ok(None) => {
+            slot_guard.committed = false;
+            true
+        }
         Ok(Some((existing_kind, _))) if existing_kind == "invoice" => false,
         Ok(Some((existing_kind, _))) => {
             return Err((
@@ -625,6 +760,17 @@ async fn create_epay_invoice(
             ));
         }
     };
+    if reserved_new && state.rate_limiter.check(&format!("epay:{pid}")).is_err() {
+        let _ = state
+            .storage
+            .release_epay_order_slot(state.cfg.server.network, &out_trade_no, &slot_token)
+            .await;
+        slot_guard.committed = true;
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for epay order creation".into(),
+        ));
+    }
 
     // Legacy backward-compatibility check for sessions created before migration 007
     if let Ok(Some(_)) = state
@@ -640,6 +786,7 @@ async fn create_epay_invoice(
                 .storage
                 .release_epay_order_slot(state.cfg.server.network, &out_trade_no, &slot_token)
                 .await;
+            slot_guard.committed = true;
         }
         return Err((
             StatusCode::CONFLICT,
@@ -661,16 +808,21 @@ async fn create_epay_invoice(
         metadata: Some(serde_json::json!({ "_epay": epay_meta })),
         ttl_secs: None,
         idempotency_key: Some(format!("epay:{out_trade_no}")),
+        checkout_session_id: None,
     };
 
     match create_invoice_core(state, input).await {
-        Ok((inv, _)) => Ok(inv),
+        Ok((inv, _)) => {
+            slot_guard.committed = true;
+            Ok(inv)
+        }
         Err(e) => {
             if reserved_new {
                 let _ = state
                     .storage
                     .release_epay_order_slot(state.cfg.server.network, &out_trade_no, &slot_token)
                     .await;
+                slot_guard.committed = true;
             }
             Err((e.status, e.message))
         }
@@ -805,6 +957,27 @@ async fn api_query(
                             .get_invoice(inv_id)
                             .await
                             .map(|opt| opt.filter(|i| i.network == state.cfg.server.network))
+                    } else if let Some(meta) = sess
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("_epay"))
+                        .and_then(|v| serde_json::from_value::<EpayMeta>(v.clone()).ok())
+                    {
+                        // Return unpaid status: 0 directly from the authoritative `epay-sess:{out_trade_no}`
+                        // row so a newer REST checkout session sharing `external_id` can never shadow it.
+                        return Json(serde_json::json!({
+                            "code": 1,
+                            "msg": "succ",
+                            "trade_no": sess.id,
+                            "out_trade_no": out_trade_no,
+                            "type": meta.pay_type,
+                            "pid": epay.pid,
+                            "name": meta.name,
+                            "money": meta.money,
+                            "status": 0,
+                            "param": meta.param.unwrap_or_default(),
+                        }))
+                        .into_response();
                     } else {
                         Ok(None)
                     }

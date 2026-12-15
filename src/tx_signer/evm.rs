@@ -2,6 +2,7 @@ use crate::crypto::to_eip55_checksum;
 use crate::domain::AtomicAmount;
 use crate::tx_signer::{
     SecretKeyBytes, SignedTxReceipt, SignerError, TransferIntent, TxConfirmation,
+    sanitize_reqwest_error, sanitize_url_for_log,
 };
 use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
 use reqwest::Client;
@@ -207,6 +208,12 @@ fn evm_nonce_floor_map() -> &'static std::sync::Mutex<std::collections::HashMap<
         std::sync::Mutex<std::collections::HashMap<(crate::domain::Chain, String), u64>>,
     > = std::sync::OnceLock::new();
     NONCES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Seeds the process-wide monotonic EVM nonce floor from persisted `LocalSpendLedger` history
+/// so signer restarts and `--once` cron invocations never reuse an in-flight nonce on lagging RPCs.
+pub fn seed_evm_nonce_floor(chain: crate::domain::Chain, from_addr: &str, used_nonce: u64) {
+    record_evm_nonce_used(chain, from_addr, used_nonce);
 }
 
 fn record_evm_nonce_used(chain: crate::domain::Chain, from_addr: &str, used_nonce: u64) {
@@ -463,10 +470,23 @@ pub async fn sign_and_broadcast_evm_with_overrides(
             raw_tx,
             estimated_fee_atomic: Some(AtomicAmount(max_gas_cost)),
             broadcasted: false,
+            used_nonce: Some(nonce),
         });
     }
 
-    match evm_rpc_call(http, rpc_urls, "eth_sendRawTransaction", json!([raw_tx])).await {
+    // Hard lease-deadline check immediately before broadcast AND across failover endpoints
+    // so slow pre-broadcast or failover RPCs can never submit after the gateway lease expired.
+    intent.check_broadcast_deadline()?;
+
+    match evm_rpc_call_with_deadline(
+        http,
+        rpc_urls,
+        "eth_sendRawTransaction",
+        json!([raw_tx]),
+        intent.broadcast_deadline,
+    )
+    .await
+    {
         Ok(sent) => {
             // ALWAYS trust locally computed cryptographic `local_tx_hash` (never overwrite with untrusted RPC response)
             if let Some(rpc_hash) = sent.as_str()
@@ -485,9 +505,14 @@ pub async fn sign_and_broadcast_evm_with_overrides(
                 raw_tx,
                 estimated_fee_atomic: Some(AtomicAmount(max_gas_cost)),
                 broadcasted: true,
+                used_nonce: Some(nonce),
             })
         }
         Err(err) => {
+            if matches!(err, SignerError::Transient(ref m) if m.starts_with("PREBROADCAST_RETRYABLE:"))
+            {
+                return Err(err);
+            }
             let lower = err.to_string().to_ascii_lowercase();
             // If RPC failover reports the tx is already known in mempool, broadcast succeeded!
             if lower.contains("already known") || lower.contains("known transaction") {
@@ -498,6 +523,7 @@ pub async fn sign_and_broadcast_evm_with_overrides(
                     raw_tx,
                     estimated_fee_atomic: Some(AtomicAmount(max_gas_cost)),
                     broadcasted: true,
+                    used_nonce: Some(nonce),
                 });
             }
             // Probe chain/mempool for `local_tx_hash` BEFORE accepting even a Permanent error
@@ -519,6 +545,7 @@ pub async fn sign_and_broadcast_evm_with_overrides(
                     raw_tx,
                     estimated_fee_atomic: Some(AtomicAmount(max_gas_cost)),
                     broadcasted: true,
+                    used_nonce: Some(nonce),
                 });
             }
             if matches!(err, SignerError::Permanent(_)) {
@@ -652,20 +679,21 @@ pub async fn verify_evm_rpc_urls_chain_id(
             Ok(resp) => match resp.error_for_status() {
                 Ok(ok) => match ok.json::<Value>().await {
                     Ok(parsed) => {
+                        let safe_url = sanitize_url_for_log(url);
                         let Some(hex_id) = parsed.get("result").and_then(Value::as_str) else {
-                            last_transient = format!("eth_chainId missing result on {url}");
+                            last_transient = format!("eth_chainId missing result on {safe_url}");
                             continue;
                         };
                         let got = match parse_hex_u64(hex_id) {
                             Ok(id) => id,
                             Err(e) => {
-                                last_transient = format!("invalid eth_chainId on {url}: {e}");
+                                last_transient = format!("invalid eth_chainId on {safe_url}: {e}");
                                 continue;
                             }
                         };
                         if got != expected_chain_id {
                             return Err(SignerError::Permanent(format!(
-                                "RPC chainId mismatch on {url}: expected {expected_chain_id} ({chain} {network}), got {got}"
+                                "RPC chainId mismatch on {safe_url}: expected {expected_chain_id} ({chain} {network}), got {got}"
                             )));
                         }
                         if let Ok(mut c) = cache.lock() {
@@ -673,11 +701,11 @@ pub async fn verify_evm_rpc_urls_chain_id(
                         }
                         verified_urls.push(url.clone());
                     }
-                    Err(e) => last_transient = e.to_string(),
+                    Err(e) => last_transient = sanitize_reqwest_error(&e),
                 },
-                Err(e) => last_transient = e.to_string(),
+                Err(e) => last_transient = sanitize_reqwest_error(&e),
             },
-            Err(e) => last_transient = e.to_string(),
+            Err(e) => last_transient = sanitize_reqwest_error(&e),
         }
     }
     if verified_urls.is_empty() {
@@ -688,11 +716,62 @@ pub async fn verify_evm_rpc_urls_chain_id(
     Ok(verified_urls)
 }
 
+/// Checks across EVERY configured RPC endpoint (issuing all 3 calls against the same endpoint to
+/// prevent split-failover skew) that `tx_hash` is absent from chain/mempool AND `pending == latest`.
+/// Returns `Ok(true)` ONLY if every endpoint succeeds and agrees, preventing premature unpausing.
+pub async fn is_evm_tx_absent_and_mempool_clear(
+    http: &Client,
+    rpc_urls: &[String],
+    tx_hash: &str,
+    from_address: &str,
+) -> Result<bool, SignerError> {
+    if rpc_urls.is_empty() {
+        return Ok(false);
+    }
+    for url in rpc_urls {
+        let single = std::slice::from_ref(url);
+        let tx_obj = evm_rpc_call(http, single, "eth_getTransactionByHash", json!([tx_hash])).await?;
+        if !tx_obj.is_null() {
+            return Ok(false);
+        }
+        let latest_v = evm_rpc_call(
+            http,
+            single,
+            "eth_getTransactionCount",
+            json!([from_address, "latest"]),
+        )
+        .await?;
+        let pending_v = evm_rpc_call(
+            http,
+            single,
+            "eth_getTransactionCount",
+            json!([from_address, "pending"]),
+        )
+        .await?;
+        let latest_n = parse_hex_u64(latest_v.as_str().unwrap_or_default())?;
+        let pending_n = parse_hex_u64(pending_v.as_str().unwrap_or_default())?;
+        if pending_n != latest_n {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 async fn evm_rpc_call(
     http: &Client,
     rpc_urls: &[String],
     method: &str,
     params: Value,
+) -> Result<Value, SignerError> {
+    evm_rpc_call_with_deadline(http, rpc_urls, method, params, None).await
+}
+
+async fn evm_rpc_call_with_deadline(
+    http: &Client,
+    rpc_urls: &[String],
+    method: &str,
+    params: Value,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Value, SignerError> {
     if rpc_urls.is_empty() {
         return Err(SignerError::Permanent(format!(
@@ -701,13 +780,38 @@ async fn evm_rpc_call(
     }
     let mut last_err = String::new();
     for (i, url) in rpc_urls.iter().enumerate() {
+        let req_timeout = if let Some(dl) = deadline {
+            match dl.checked_duration_since(std::time::Instant::now()) {
+                Some(rem) if rem >= std::time::Duration::from_secs(1) => {
+                    Some(rem.min(std::time::Duration::from_secs(20)))
+                }
+                _ => {
+                    if i == 0 {
+                        return Err(SignerError::Transient(
+                            "PREBROADCAST_RETRYABLE: payout lease deadline exceeded before broadcast"
+                                .into(),
+                        ));
+                    }
+                    last_err = format!(
+                        "{last_err}; lease deadline reached before failover endpoint {i}"
+                    );
+                    break;
+                }
+            }
+        } else {
+            None
+        };
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
             "params": params,
         });
-        match http.post(url).json(&body).send().await {
+        let mut req = http.post(url).json(&body);
+        if let Some(t) = req_timeout {
+            req = req.timeout(t);
+        }
+        match req.send().await {
             Ok(resp) => match resp.error_for_status() {
                 Ok(ok) => match ok.json::<Value>().await {
                     Ok(parsed) => {
@@ -743,14 +847,15 @@ async fn evm_rpc_call(
                             last_err = "empty rpc result".into();
                         }
                     }
-                    Err(e) => last_err = e.to_string(),
+                    Err(e) => last_err = sanitize_reqwest_error(&e),
                 },
-                Err(e) => last_err = e.to_string(),
+                Err(e) => last_err = sanitize_reqwest_error(&e),
             },
-            Err(e) => last_err = e.to_string(),
+            Err(e) => last_err = sanitize_reqwest_error(&e),
         }
         if i + 1 < rpc_urls.len() {
-            warn!(method, url, error = %last_err, "evm signer rpc failed, failing over");
+            let safe_url = sanitize_url_for_log(url);
+            warn!(method, url = %safe_url, error = %last_err, "evm signer rpc failed, failing over");
         }
     }
     Err(SignerError::Transient(format!(

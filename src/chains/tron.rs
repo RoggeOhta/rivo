@@ -68,10 +68,13 @@ impl TronAdapter {
         let resp = req
             .send()
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| crate::tx_signer::sanitize_reqwest_error(&e))?
             .error_for_status()
-            .map_err(|e| e.to_string())?;
-        let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+            .map_err(|e| crate::tx_signer::sanitize_reqwest_error(&e))?;
+        let val: Value = resp
+            .json()
+            .await
+            .map_err(|e| crate::tx_signer::sanitize_reqwest_error(&e))?;
         let block_id = val
             .get("blockID")
             .and_then(Value::as_str)
@@ -105,7 +108,8 @@ impl TronAdapter {
             if let Err(e) = self.verify_endpoint_network(base).await {
                 last_err = e;
                 if i + 1 < self.cfg.api_urls.len() {
-                    warn!(chain = "tron", url = base, error = %last_err, "tron api network check failed, failing over");
+                    let safe_base = crate::tx_signer::sanitize_url_for_log(base);
+                    warn!(chain = "tron", url = %safe_base, error = %last_err, "tron api network check failed, failing over");
                 }
                 continue;
             }
@@ -121,14 +125,15 @@ impl TronAdapter {
                 Ok(resp) => match resp.error_for_status() {
                     Ok(ok) => match ok.json::<Value>().await {
                         Ok(val) => return Ok(val),
-                        Err(e) => last_err = e.to_string(),
+                        Err(e) => last_err = crate::tx_signer::sanitize_reqwest_error(&e),
                     },
-                    Err(e) => last_err = e.to_string(),
+                    Err(e) => last_err = crate::tx_signer::sanitize_reqwest_error(&e),
                 },
-                Err(e) => last_err = e.to_string(),
+                Err(e) => last_err = crate::tx_signer::sanitize_reqwest_error(&e),
             }
             if i + 1 < self.cfg.api_urls.len() {
-                warn!(chain = "tron", url, error = %last_err, "tron api failed, failing over");
+                let safe_url = crate::tx_signer::sanitize_url_for_log(&url);
+                warn!(chain = "tron", url = %safe_url, error = %last_err, "tron api failed, failing over");
             }
         }
         Err(ChainError::Transient(format!(
@@ -142,7 +147,8 @@ impl TronAdapter {
             if let Err(e) = self.verify_endpoint_network(base).await {
                 last_err = e;
                 if i + 1 < self.cfg.api_urls.len() {
-                    warn!(chain = "tron", url = base, error = %last_err, "tron post api network check failed, failing over");
+                    let safe_base = crate::tx_signer::sanitize_url_for_log(base);
+                    warn!(chain = "tron", url = %safe_base, error = %last_err, "tron post api network check failed, failing over");
                 }
                 continue;
             }
@@ -155,14 +161,15 @@ impl TronAdapter {
                 Ok(resp) => match resp.error_for_status() {
                     Ok(ok) => match ok.json::<Value>().await {
                         Ok(val) => return Ok(val),
-                        Err(e) => last_err = e.to_string(),
+                        Err(e) => last_err = crate::tx_signer::sanitize_reqwest_error(&e),
                     },
-                    Err(e) => last_err = e.to_string(),
+                    Err(e) => last_err = crate::tx_signer::sanitize_reqwest_error(&e),
                 },
-                Err(e) => last_err = e.to_string(),
+                Err(e) => last_err = crate::tx_signer::sanitize_reqwest_error(&e),
             }
             if i + 1 < self.cfg.api_urls.len() {
-                warn!(chain = "tron", url, error = %last_err, "tron post api failed, failing over");
+                let safe_url = crate::tx_signer::sanitize_url_for_log(&url);
+                warn!(chain = "tron", url = %safe_url, error = %last_err, "tron post api failed, failing over");
             }
         }
         Err(ChainError::Transient(format!(
@@ -596,9 +603,18 @@ impl ChainAdapter for TronAdapter {
         &self,
         invoices: &[Invoice],
     ) -> Result<HashMap<String, Vec<ObservedTransfer>>, ChainError> {
+        let (obs, _) = self.check_invoices_checked(invoices).await?;
+        Ok(obs)
+    }
+
+    async fn check_invoices_checked(
+        &self,
+        invoices: &[Invoice],
+    ) -> Result<(HashMap<String, Vec<ObservedTransfer>>, HashSet<String>), ChainError> {
         let mut results: HashMap<String, Vec<ObservedTransfer>> = HashMap::new();
+        let mut incomplete_ids: HashSet<String> = HashSet::new();
         if invoices.is_empty() {
-            return Ok(results);
+            return Ok((results, incomplete_ids));
         }
 
         // Propagate transient error instead of falling back to 0 so confirmed native TRX txs are never silently downgraded
@@ -678,11 +694,10 @@ impl ChainAdapter for TronAdapter {
                 }
 
                 let (confirmed_data, unconfirmed_data) = &trc20_cache[&cache_key];
-                // Count how many Transfer events each tx_id emits to `(inv.watch_address, contract)`.
-                // TronGrid returns events in descending order whereas FullNode `gettransactioninfobyid`
-                // logs are ascending; for any multi-transfer tx (>1 event), resolve via FullNode logs so
-                // `check_invoices` and `verify_tx_for_invoice` assign identical `output_index` values.
-                let mut confirmed_multi = HashMap::<String, usize>::new();
+                // Count how many Transfer events each tx_id emits to `(inv.watch_address, contract)`
+                // AND track whether at least one event matches `inv.expected_atomic.0` so TreasuryAmount
+                // dust multi-transfer spam never triggers `/wallet/gettransactioninfobyid` storms.
+                let mut confirmed_multi = HashMap::<String, (usize, bool)>::new();
                 for tx in confirmed_data {
                     if tx.tx_type.as_deref() == Some("Transfer")
                         && tx
@@ -691,14 +706,19 @@ impl ChainAdapter for TronAdapter {
                             .is_some_and(|ti| ti.address == *contract)
                         && tx.to == inv.watch_address
                         && tx.block_timestamp >= min_ts_ms
-                        && tx.value.parse::<u128>().is_ok_and(|a| a > 0)
+                        && let Ok(a) = tx.value.parse::<u128>()
+                        && a > 0
                     {
-                        *confirmed_multi
+                        let entry = confirmed_multi
                             .entry(tx.transaction_id.to_ascii_lowercase())
-                            .or_insert(0) += 1;
+                            .or_insert((0, false));
+                        entry.0 += 1;
+                        if a == inv.expected_atomic.0 {
+                            entry.1 = true;
+                        }
                     }
                 }
-                let mut unconfirmed_multi = HashMap::<String, usize>::new();
+                let mut unconfirmed_multi = HashMap::<String, (usize, bool)>::new();
                 for tx in unconfirmed_data {
                     if tx.tx_type.as_deref() == Some("Transfer")
                         && tx
@@ -707,11 +727,16 @@ impl ChainAdapter for TronAdapter {
                             .is_some_and(|ti| ti.address == *contract)
                         && tx.to == inv.watch_address
                         && tx.block_timestamp >= min_ts_ms
-                        && tx.value.parse::<u128>().is_ok_and(|a| a > 0)
+                        && let Ok(a) = tx.value.parse::<u128>()
+                        && a > 0
                     {
                         let cid = tx.transaction_id.to_ascii_lowercase();
                         if !confirmed_multi.contains_key(&cid) {
-                            *unconfirmed_multi.entry(cid).or_insert(0) += 1;
+                            let entry = unconfirmed_multi.entry(cid).or_insert((0, false));
+                            entry.0 += 1;
+                            if a == inv.expected_atomic.0 {
+                                entry.1 = true;
+                            }
                         }
                     }
                 }
@@ -741,35 +766,56 @@ impl ChainAdapter for TronAdapter {
                         continue;
                     }
                     let canon_id = tx.transaction_id.to_ascii_lowercase();
-                    if confirmed_multi.get(&canon_id).copied().unwrap_or(0) > 1 {
+                    let (multi_count, has_matching_amt) =
+                        confirmed_multi.get(&canon_id).copied().unwrap_or((0, false));
+                    if multi_count > 1 {
+                        if inv.address_mode == AddressMode::TreasuryAmount && !has_matching_amt {
+                            continue;
+                        }
                         if handled_multi.insert(canon_id.clone()) {
                             let info_raw = if let Some(cached) = tx_info_cache.get(&canon_id) {
                                 cached.clone()
                             } else {
-                                let fetched = self
+                                match self
                                     .post_json(
                                         "/wallet/gettransactioninfobyid",
                                         json!({ "value": &canon_id }),
                                     )
-                                    .await?;
-                                tx_info_cache.insert(canon_id.clone(), fetched.clone());
-                                fetched
+                                    .await
+                                {
+                                    Ok(fetched) => {
+                                        tx_info_cache.insert(canon_id.clone(), fetched.clone());
+                                        fetched
+                                    }
+                                    Err(e) => {
+                                        warn!(chain = "tron", invoice_id = %inv.id, tx_id = %canon_id, error = %e, "tron multi-transfer confirmed gettransactioninfobyid failed; marking invoice incomplete");
+                                        incomplete_ids.insert(inv.id.clone());
+                                        continue;
+                                    }
+                                }
                             };
-                            let parsed = parse_tron_tx_info_trc20_logs(
+                            match parse_tron_tx_info_trc20_logs(
                                 &info_raw,
                                 &canon_id,
                                 contract,
                                 &inv.watch_address,
                                 solid_tip,
                                 inv.required_confirmations,
-                            )?;
-                            for obs in parsed {
-                                if inv.address_mode == AddressMode::TreasuryAmount
-                                    && obs.amount.0 != inv.expected_atomic.0
-                                {
-                                    continue;
+                            ) {
+                                Ok(parsed) => {
+                                    for obs in parsed {
+                                        if inv.address_mode == AddressMode::TreasuryAmount
+                                            && obs.amount.0 != inv.expected_atomic.0
+                                        {
+                                            continue;
+                                        }
+                                        seen.insert((obs.tx_hash.clone(), obs.output_index), obs);
+                                    }
                                 }
-                                seen.insert((obs.tx_hash.clone(), obs.output_index), obs);
+                                Err(e) => {
+                                    warn!(chain = "tron", invoice_id = %inv.id, tx_id = %canon_id, error = %e, "tron multi-transfer confirmed receipt not ready/invalid; marking invoice incomplete");
+                                    incomplete_ids.insert(inv.id.clone());
+                                }
                             }
                         }
                         continue;
@@ -820,35 +866,58 @@ impl ChainAdapter for TronAdapter {
                     if amt == 0 {
                         continue;
                     }
-                    if unconfirmed_multi.get(&canon_id).copied().unwrap_or(0) > 1 {
+                    let (multi_count, has_matching_amt) = unconfirmed_multi
+                        .get(&canon_id)
+                        .copied()
+                        .unwrap_or((0, false));
+                    if multi_count > 1 {
+                        if inv.address_mode == AddressMode::TreasuryAmount && !has_matching_amt {
+                            continue;
+                        }
                         if handled_multi.insert(canon_id.clone()) {
                             let info_raw = if let Some(cached) = tx_info_cache.get(&canon_id) {
                                 cached.clone()
                             } else {
-                                let fetched = self
+                                match self
                                     .post_json(
                                         "/wallet/gettransactioninfobyid",
                                         json!({ "value": &canon_id }),
                                     )
-                                    .await?;
-                                tx_info_cache.insert(canon_id.clone(), fetched.clone());
-                                fetched
+                                    .await
+                                {
+                                    Ok(fetched) => {
+                                        tx_info_cache.insert(canon_id.clone(), fetched.clone());
+                                        fetched
+                                    }
+                                    Err(e) => {
+                                        warn!(chain = "tron", invoice_id = %inv.id, tx_id = %canon_id, error = %e, "tron multi-transfer unconfirmed gettransactioninfobyid failed; marking invoice incomplete");
+                                        incomplete_ids.insert(inv.id.clone());
+                                        continue;
+                                    }
+                                }
                             };
-                            let parsed = parse_tron_tx_info_trc20_logs(
+                            match parse_tron_tx_info_trc20_logs(
                                 &info_raw,
                                 &canon_id,
                                 contract,
                                 &inv.watch_address,
                                 solid_tip,
                                 inv.required_confirmations,
-                            )?;
-                            for obs in parsed {
-                                if inv.address_mode == AddressMode::TreasuryAmount
-                                    && obs.amount.0 != inv.expected_atomic.0
-                                {
-                                    continue;
+                            ) {
+                                Ok(parsed) => {
+                                    for obs in parsed {
+                                        if inv.address_mode == AddressMode::TreasuryAmount
+                                            && obs.amount.0 != inv.expected_atomic.0
+                                        {
+                                            continue;
+                                        }
+                                        seen.insert((obs.tx_hash.clone(), obs.output_index), obs);
+                                    }
                                 }
-                                seen.insert((obs.tx_hash.clone(), obs.output_index), obs);
+                                Err(e) => {
+                                    warn!(chain = "tron", invoice_id = %inv.id, tx_id = %canon_id, error = %e, "tron multi-transfer unconfirmed receipt not yet indexed; marking invoice incomplete");
+                                    incomplete_ids.insert(inv.id.clone());
+                                }
                             }
                         }
                         continue;
@@ -949,7 +1018,7 @@ impl ChainAdapter for TronAdapter {
             }
         }
 
-        Ok(results)
+        Ok((results, incomplete_ids))
     }
 
     async fn verify_tx_for_invoice(

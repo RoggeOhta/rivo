@@ -37,6 +37,24 @@ pub struct TransferIntent {
     pub decimals: u8,
     pub to_address: String,
     pub amount_atomic: AtomicAmount,
+    /// Optional monotonic local deadline derived from `payout.lease_expires_at` minus a safety margin.
+    /// Enforced strictly BEFORE broadcasting so slow pre-broadcast RPC failover can never submit a
+    /// transaction after the gateway lease has expired (preventing cancelled/requeued double-spends).
+    pub broadcast_deadline: Option<std::time::Instant>,
+}
+
+impl TransferIntent {
+    pub fn check_broadcast_deadline(&self) -> Result<(), SignerError> {
+        if let Some(deadline) = self.broadcast_deadline
+            && std::time::Instant::now() >= deadline
+        {
+            return Err(SignerError::Transient(
+                "payout lease deadline exceeded before broadcast; aborting without submission"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +64,46 @@ pub struct SignedTxReceipt {
     pub raw_tx: String,
     pub estimated_fee_atomic: Option<AtomicAmount>,
     pub broadcasted: bool,
+    /// EVM transaction nonce used (if applicable), persisted in `LocalSpendLedger` so restarts
+    /// and `--once` cron runs preserve the monotonic nonce floor across lagging failover RPCs.
+    pub used_nonce: Option<u64>,
+}
+
+/// Strips path segments, query parameters, and credentials from an RPC/API URL before logging or
+/// including in error messages (prevents leaking Alchemy/Infura/Helius/QuickNode API keys).
+pub fn sanitize_url_for_log(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(u) => {
+            let host = u.host_str().unwrap_or("unknown");
+            match u.port() {
+                Some(p) => format!("{}://{}:{}", u.scheme(), host, p),
+                None => format!("{}://{}", u.scheme(), host),
+            }
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+/// Formats a `reqwest::Error` without embedding raw URL paths or query strings so RPC API keys
+/// never leak from the isolated signer into gateway DB `payouts.error_message` or outbound webhooks.
+pub fn sanitize_reqwest_error(e: &reqwest::Error) -> String {
+    let host_part = e
+        .url()
+        .map(|u| format!(" ({})", sanitize_url_for_log(u.as_str())))
+        .unwrap_or_default();
+    if let Some(status) = e.status() {
+        format!("http status {}{}", status.as_u16(), host_part)
+    } else if e.is_timeout() {
+        format!("request timeout{host_part}")
+    } else if e.is_connect() {
+        format!("connection error{host_part}")
+    } else if e.is_decode() {
+        format!("response decode error{host_part}")
+    } else if e.is_redirect() {
+        format!("unexpected redirect{host_part}")
+    } else {
+        format!("http transport error{host_part}")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +277,11 @@ pub fn derive_sol_privkey_from_mnemonic(
     mnemonic_words: &str,
     index: u32,
 ) -> Result<SecretKeyBytes, SignerError> {
+    if index >= 0x8000_0000 {
+        return Err(SignerError::Permanent(
+            "solana derivation index exceeds non-hardened 2^31-1 range".into(),
+        ));
+    }
     let mnemonic = Mnemonic::parse_in_normalized(Language::English, mnemonic_words.trim())
         .map_err(|e| SignerError::Permanent(format!("invalid BIP-39 mnemonic: {e}")))?;
     let seed = Zeroizing::new(mnemonic.to_seed(""));
@@ -308,5 +371,24 @@ mod tests {
 
         let sec = SecretString::new("super-secret-mnemonic".into());
         assert_eq!(format!("{sec:?}"), "SecretString([REDACTED])");
+
+        // 4. RPC URL sanitization strips path tokens and query API keys
+        let safe_alchemy = sanitize_url_for_log("https://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_TOKEN?api-key=QUERY_SECRET");
+        assert_eq!(safe_alchemy, "https://eth-mainnet.g.alchemy.com");
+        assert!(!safe_alchemy.contains("SUPER_SECRET_TOKEN"));
+        assert!(!safe_alchemy.contains("QUERY_SECRET"));
+
+        // 5. Expired broadcast_deadline aborts pre-broadcast cleanly as Transient
+        let expired_intent = TransferIntent {
+            chain: Chain::Eth,
+            network: Network::Testnet,
+            asset: "ETH".into(),
+            contract: None,
+            decimals: 18,
+            to_address: "0x1111111111111111111111111111111111111111".into(),
+            amount_atomic: AtomicAmount(1),
+            broadcast_deadline: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)),
+        };
+        assert!(expired_intent.check_broadcast_deadline().unwrap_err().is_transient());
     }
 }

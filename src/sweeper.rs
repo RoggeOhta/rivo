@@ -175,6 +175,15 @@ pub async fn run_sweep_cli(opts: SweepCommandOptions) -> Result<(), Box<dyn std:
                 && r.network == cfg.server.network
                 && r.address_mode == AddressMode::Derived
                 && r.derivation_index.is_some()
+                // Enforce across BOTH local SQLite and `--input-json` so sweeping never drains
+                // a still-active/underpaid deposit address while the watcher expects top-ups.
+                && matches!(
+                    r.status,
+                    crate::domain::InvoiceStatus::Paid
+                        | crate::domain::InvoiceStatus::LatePaid
+                        | crate::domain::InvoiceStatus::Expired
+                        | crate::domain::InvoiceStatus::Cancelled
+                )
         })
         .collect();
 
@@ -463,6 +472,7 @@ pub async fn run_sweep_cli(opts: SweepCommandOptions) -> Result<(), Box<dyn std:
 #[derive(Default)]
 struct SweepBatchBudget {
     evm_topup_wei: u128,
+    evm_funder_uncertain: bool,
     tron_topup_sun: u64,
     sol_fee_lamports: u64,
     initialized_sol_atas: HashSet<(String, String)>,
@@ -484,11 +494,13 @@ async fn execute_single_sweep(
         let mut topup_tx = None;
         let precomputed_sweep_fees: Option<(u128, u128, u64)>;
         let sweep_amount = if let Some(ref contract) = row.contract {
-            // ERC-20 sweep: estimate actual gas limit (covers Arbitrum L2 calldata gas & proxy tokens)
+            // ERC-20 sweep: estimate actual gas limit (covers Arbitrum L2 calldata gas & proxy tokens).
+            // Propagate Permanent revert errors AND enforce max_gas_limit BEFORE funding gas so
+            // RIVO_GAS_FUNDER_KEY never funds addresses whose ERC-20 sweep will revert or exceed gas caps.
             let (prio_fee, max_fee) = estimate_eip1559_fees(http, rpc_urls).await?;
             let to20 = crate::tx_signer::evm::parse_evm_addr20(to_address)?;
             let erc20_data = crate::tx_signer::evm::encode_erc20_transfer_data(to20, live_bal);
-            let est_gas = crate::tx_signer::evm::estimate_evm_transfer_gas_limit(
+            let est_gas = match crate::tx_signer::evm::estimate_evm_transfer_gas_limit(
                 http,
                 rpc_urls,
                 &row.deposit_address,
@@ -498,11 +510,31 @@ async fn execute_single_sweep(
                 120_000,
             )
             .await
-            .unwrap_or(120_000)
-            .max(120_000);
+            {
+                Ok(g) => g.max(120_000),
+                Err(e) if e.to_string().to_ascii_lowercase().contains("insufficient funds") => {
+                    // Balance-checking RPCs (Erigon/Nethermind/BSC) reject eth_estimateGas from a
+                    // 0-ETH deposit address prior to auto-topup; fall back to 120k while still
+                    // propagating contract revert errors so we never fund un-sweepable tokens.
+                    120_000
+                }
+                Err(e) => return Err(e),
+            };
+            let evm_bounds = crate::tx_signer::evm::EvmFeeBounds::default();
+            if est_gas > evm_bounds.max_gas_limit {
+                return Err(SignerError::Permanent(format!(
+                    "estimated ERC-20 sweep gas_limit ({est_gas}) exceeds hard safety cap ({}) before gas top-up",
+                    evm_bounds.max_gas_limit
+                )));
+            }
             let needed_gas = max_fee.saturating_mul(u128::from(est_gas));
             let cur_native = get_native_balance(http, rpc_urls, &row.deposit_address).await?;
             if cur_native < needed_gas {
+                if budget.evm_funder_uncertain {
+                    return Err(SignerError::Permanent(
+                        "halting further EVM gas-funder top-ups in this batch after a prior BroadcastUncertain top-up (prevents nonce collision)".into(),
+                    ));
+                }
                 let funder = gas_funder_key.ok_or_else(|| {
                     SignerError::Permanent(format!(
                         "ERC-20 sweep from {} needs {} wei gas (has {}); set RIVO_GAS_FUNDER_KEY to auto-fund gas",
@@ -519,7 +551,8 @@ async fn execute_single_sweep(
                         "computed EVM gas top-up ({topup_amt} wei) exceeds per-address safety cap ({MAX_EVM_TOPUP_WEI} wei)"
                     )));
                 }
-                let new_total = budget.evm_topup_wei.saturating_add(topup_amt);
+                let prev_total = budget.evm_topup_wei;
+                let new_total = prev_total.saturating_add(topup_amt);
                 if new_total > MAX_BATCH_EVM_TOPUP_WEI {
                     return Err(SignerError::Permanent(format!(
                         "cumulative EVM gas top-up ({new_total} wei) exceeds per-run safety cap ({MAX_BATCH_EVM_TOPUP_WEI} wei)"
@@ -533,10 +566,22 @@ async fn execute_single_sweep(
                     decimals: 18,
                     to_address: row.deposit_address.clone(),
                     amount_atomic: AtomicAmount(topup_amt),
+                    broadcast_deadline: None,
                 };
-                let receipt =
-                    sign_and_broadcast_evm(http, rpc_urls, &topup_intent, funder, false).await?;
+                // Charge budget UPFRONT and refund ONLY on strictly pre-broadcast errors so
+                // `BroadcastUncertain` from a malicious/flaky RPC can never bypass batch caps.
                 budget.evm_topup_wei = new_total;
+                let receipt = match sign_and_broadcast_evm(http, rpc_urls, &topup_intent, funder, false).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if e.uncertain_tx_hash().is_none() {
+                            budget.evm_topup_wei = prev_total;
+                        } else {
+                            budget.evm_funder_uncertain = true;
+                        }
+                        return Err(e);
+                    }
+                };
                 // Wait up to 90s for gas top-up confirmation before sweeping ERC-20
                 let mut topup_confirmed = false;
                 for _ in 0..30 {
@@ -595,6 +640,7 @@ async fn execute_single_sweep(
             decimals: row.decimals,
             to_address: to_address.to_string(),
             amount_atomic: AtomicAmount(sweep_amount),
+            broadcast_deadline: None,
         };
         let receipt = crate::tx_signer::evm::sign_and_broadcast_evm_with_overrides(
             http,
@@ -635,6 +681,7 @@ async fn execute_single_sweep(
                         "cumulative TRON gas top-up ({new_sun} sun) exceeds per-run safety cap ({MAX_BATCH_TRON_TOPUP_SUN} sun)"
                     )));
                 }
+                let prev_sun = budget.tron_topup_sun;
                 let topup_intent = TransferIntent {
                     chain: Chain::Tron,
                     network: cfg.server.network,
@@ -643,8 +690,10 @@ async fn execute_single_sweep(
                     decimals: 6,
                     to_address: row.deposit_address.clone(),
                     amount_atomic: AtomicAmount(topup_sun),
+                    broadcast_deadline: None,
                 };
-                let receipt = sign_and_broadcast_tron(
+                budget.tron_topup_sun = new_sun;
+                let receipt = match sign_and_broadcast_tron(
                     http,
                     rpc_urls,
                     &cfg.chains.tron.api_key,
@@ -652,8 +701,16 @@ async fn execute_single_sweep(
                     funder,
                     false,
                 )
-                .await?;
-                budget.tron_topup_sun = new_sun;
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if e.uncertain_tx_hash().is_none() {
+                            budget.tron_topup_sun = prev_sun;
+                        }
+                        return Err(e);
+                    }
+                };
                 // Poll until the TRX energy top-up is actually visible on the deposit address (up to 30s)
                 let mut funded = false;
                 for _ in 0..10 {
@@ -697,6 +754,7 @@ async fn execute_single_sweep(
             decimals: row.decimals,
             to_address: to_address.to_string(),
             amount_atomic: AtomicAmount(sweep_amount),
+            broadcast_deadline: None,
         };
         let receipt = sign_and_broadcast_tron(
             http,
@@ -761,9 +819,14 @@ async fn execute_single_sweep(
             decimals: row.decimals,
             to_address: to_address.to_string(),
             amount_atomic: AtomicAmount(sweep_amount),
+            broadcast_deadline: None,
         };
         let create_ata = ata_key_to_mark.is_some() || gas_funder_key.is_none();
-        let receipt = crate::tx_signer::sol::sign_and_broadcast_sol_with_ata_creation(
+        let prev_sol_fee = budget.sol_fee_lamports;
+        if gas_funder_key.is_some() {
+            budget.sol_fee_lamports = prev_sol_fee.saturating_add(est_fee);
+        }
+        let receipt = match crate::tx_signer::sol::sign_and_broadcast_sol_with_ata_creation(
             http,
             rpc_urls,
             &sweep_intent,
@@ -772,12 +835,20 @@ async fn execute_single_sweep(
             false,
             create_ata,
         )
-        .await?;
-        if gas_funder_key.is_some() {
-            budget.sol_fee_lamports = budget.sol_fee_lamports.saturating_add(est_fee);
-            if let Some(k) = ata_key_to_mark {
-                budget.initialized_sol_atas.insert(k);
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if gas_funder_key.is_some() && e.uncertain_tx_hash().is_none() {
+                    budget.sol_fee_lamports = prev_sol_fee;
+                }
+                return Err(e);
             }
+        };
+        if gas_funder_key.is_some()
+            && let Some(k) = ata_key_to_mark
+        {
+            budget.initialized_sol_atas.insert(k);
         }
         Ok((None, receipt.tx_hash))
     } else {

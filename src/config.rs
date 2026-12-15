@@ -313,6 +313,41 @@ impl SignerAppConfig {
                 ));
             }
         }
+        let validate_rpc_url = |url: &str, label: &str| -> Result<(), DomainError> {
+            let parsed = crate::security::parse_http_url(url.trim()).map_err(|e| {
+                DomainError::InvalidInput(format!("invalid {label}: {e}"))
+            })?;
+            if cfg.network == Network::Mainnet {
+                let host = parsed
+                    .host_str()
+                    .unwrap_or("")
+                    .trim_start_matches('[')
+                    .trim_end_matches(']');
+                let is_loopback = host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback());
+                if parsed.scheme() != "https" && !is_loopback {
+                    return Err(DomainError::InvalidInput(format!(
+                        "mainnet signer refused to start: non-loopback {label} must use https://"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        for (label, urls) in [
+            ("rpc.eth", &cfg.rpc.eth),
+            ("rpc.bsc", &cfg.rpc.bsc),
+            ("rpc.base", &cfg.rpc.base),
+            ("rpc.arbitrum", &cfg.rpc.arbitrum),
+            ("rpc.polygon", &cfg.rpc.polygon),
+            ("rpc.tron", &cfg.rpc.tron),
+            ("rpc.sol", &cfg.rpc.sol),
+        ] {
+            for u in urls {
+                validate_rpc_url(u, label)?;
+            }
+        }
         let mut seen_signer_assets = HashSet::new();
         for a in &cfg.assets {
             let sym = a.symbol.trim().to_ascii_uppercase();
@@ -1160,6 +1195,11 @@ impl AppConfig {
                     "chains.{chain}.rpc_urls cannot be empty when enabled"
                 )));
             }
+            for u in &evm_cfg.rpc_urls {
+                crate::security::parse_http_url(u.trim()).map_err(|e| {
+                    DomainError::InvalidInput(format!("invalid chains.{chain}.rpc_urls entry: {e}"))
+                })?;
+            }
             if evm_cfg.xpub.trim().is_empty() {
                 return Err(DomainError::InvalidInput(format!(
                     "chains.{chain}.xpub cannot be empty when enabled"
@@ -1235,6 +1275,11 @@ impl AppConfig {
                     "chains.tron.api_urls cannot be empty when enabled".into(),
                 ));
             }
+            for u in &self.chains.tron.api_urls {
+                crate::security::parse_http_url(u.trim()).map_err(|e| {
+                    DomainError::InvalidInput(format!("invalid chains.tron.api_urls entry: {e}"))
+                })?;
+            }
             if self.chains.tron.address_mode == AddressMode::Derived
                 && self.chains.tron.xpub.trim().is_empty()
             {
@@ -1303,6 +1348,11 @@ impl AppConfig {
                     "chains.sol.rpc_urls cannot be empty when enabled".into(),
                 ));
             }
+            for u in &self.chains.sol.rpc_urls {
+                crate::security::parse_http_url(u.trim()).map_err(|e| {
+                    DomainError::InvalidInput(format!("invalid chains.sol.rpc_urls entry: {e}"))
+                })?;
+            }
             if !crate::crypto::validate_sol_address(&self.chains.sol.treasury_address) {
                 return Err(DomainError::InvalidInput(format!(
                     "invalid SOL treasury_address: {}",
@@ -1347,12 +1397,54 @@ impl AppConfig {
                     "chains.xmr.daemon_urls cannot be empty when enabled".into(),
                 ));
             }
-            crate::xmr_crypto::XmrViewKeys::from_hex(
+            for u in &self.chains.xmr.daemon_urls {
+                crate::security::parse_http_url(u.trim()).map_err(|e| {
+                    DomainError::InvalidInput(format!("invalid chains.xmr.daemon_urls entry: {e}"))
+                })?;
+            }
+            if self.chains.xmr.lookback_blocks < 12 {
+                return Err(DomainError::InvalidInput(
+                    "chains.xmr.lookback_blocks must be >= 12".into(),
+                ));
+            }
+            let xmr_keys = crate::xmr_crypto::XmrViewKeys::from_hex(
                 &self.chains.xmr.public_spend_key,
                 &self.chains.xmr.private_view_key,
             )?;
+            let _ = xmr_keys;
+        }
+        for origin in &self.server.cors_allowed_origins {
+            let trimmed = origin.trim();
+            if trimmed == "*" {
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case("null") || trimmed.is_empty() {
+                return Err(DomainError::InvalidInput(format!(
+                    "invalid server.cors_allowed_origins entry: '{trimmed}'"
+                )));
+            }
+            let parsed = crate::security::parse_http_url(trimmed).map_err(|e| {
+                DomainError::InvalidInput(format!(
+                    "invalid server.cors_allowed_origins entry '{trimmed}': {e}"
+                ))
+            })?;
+            if (parsed.path() != "/" && !parsed.path().is_empty())
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || trimmed.ends_with('/')
+            {
+                return Err(DomainError::InvalidInput(format!(
+                    "server.cors_allowed_origins entry '{trimmed}' must be a bare origin (scheme://host[:port]) without path, query, or trailing slash"
+                )));
+            }
         }
         if self.epay.enabled {
+            let base = self.epay.public_base_url.trim();
+            if !base.is_empty() {
+                crate::security::parse_http_url(base).map_err(|e| {
+                    DomainError::InvalidInput(format!("invalid epay.public_base_url: {e}"))
+                })?;
+            }
             if self.epay.pid.trim().is_empty() || self.epay.key.trim().is_empty() {
                 return Err(DomainError::InvalidInput(
                     "epay.pid and epay.key must not be empty when epay.enabled = true".into(),
@@ -1535,13 +1627,83 @@ impl AppConfig {
                         .into(),
                 ));
             }
-            if self.chains.xmr.enabled
-                && (self.chains.xmr.public_spend_key.trim() == SAMPLE_XMR_SPEND
-                    || self.chains.xmr.private_view_key.trim() == SAMPLE_XMR_VIEW)
+            if self.chains.xmr.enabled {
+                if self.chains.xmr.public_spend_key.trim() == SAMPLE_XMR_SPEND
+                    || self.chains.xmr.private_view_key.trim() == SAMPLE_XMR_VIEW
+                {
+                    return Err(DomainError::InvalidInput(
+                        "mainnet refused to start: replace sample chains.xmr keys".into(),
+                    ));
+                }
+                let xmr_keys = crate::xmr_crypto::XmrViewKeys::from_hex(
+                    &self.chains.xmr.public_spend_key,
+                    &self.chains.xmr.private_view_key,
+                )?;
+                if !xmr_keys.is_spend_key_torsion_free() {
+                    return Err(DomainError::InvalidInput(
+                        "mainnet refused to start: chains.xmr.public_spend_key must be a torsion-free prime-order Ed25519 point".into(),
+                    ));
+                }
+                if self.chains.xmr.lookback_blocks < self.chains.xmr.confirmations.max(30) {
+                    return Err(DomainError::InvalidInput(
+                        "mainnet refused to start: chains.xmr.lookback_blocks must be >= max(confirmations, 30)".into(),
+                    ));
+                }
+            }
+            if self
+                .server
+                .cors_allowed_origins
+                .iter()
+                .any(|o| o.trim() == "*")
             {
                 return Err(DomainError::InvalidInput(
-                    "mainnet refused to start: replace sample chains.xmr keys".into(),
+                    "mainnet refused to start: server.cors_allowed_origins must not contain wildcard '*'".into(),
                 ));
+            }
+            let require_https_or_loopback = |url: &str, label: &str| -> Result<(), DomainError> {
+                let parsed = crate::security::parse_http_url(url.trim()).map_err(|e| {
+                    DomainError::InvalidInput(format!("mainnet refused to start: invalid {label}: {e}"))
+                })?;
+                let host = parsed
+                    .host_str()
+                    .unwrap_or("")
+                    .trim_start_matches('[')
+                    .trim_end_matches(']');
+                let is_loopback = host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback());
+                if parsed.scheme() != "https" && !is_loopback {
+                    return Err(DomainError::InvalidInput(format!(
+                        "mainnet refused to start: non-loopback {label} must use https://"
+                    )));
+                }
+                Ok(())
+            };
+            for (chain, evm_cfg) in self.chains.evm_configs() {
+                if evm_cfg.enabled {
+                    for u in &evm_cfg.rpc_urls {
+                        require_https_or_loopback(u, &format!("chains.{chain}.rpc_urls"))?;
+                    }
+                }
+            }
+            if self.chains.tron.enabled {
+                for u in &self.chains.tron.api_urls {
+                    require_https_or_loopback(u, "chains.tron.api_urls")?;
+                }
+            }
+            if self.chains.sol.enabled {
+                for u in &self.chains.sol.rpc_urls {
+                    require_https_or_loopback(u, "chains.sol.rpc_urls")?;
+                }
+            }
+            if self.chains.xmr.enabled {
+                for u in &self.chains.xmr.daemon_urls {
+                    require_https_or_loopback(u, "chains.xmr.daemon_urls")?;
+                }
+            }
+            if self.epay.enabled && !self.epay.public_base_url.trim().is_empty() {
+                require_https_or_loopback(&self.epay.public_base_url, "epay.public_base_url")?;
             }
         }
         Ok(())
@@ -1850,5 +2012,33 @@ mod tests {
             cfg5.validate().is_err(),
             "empty-string payout caps must NOT bypass mainnet cap requirement"
         );
+
+        // Mainnet rejects wildcard CORS, "null" CORS, non-loopback http:// RPC URLs, and low XMR lookback
+        let mut cfg6 = cfg3.clone();
+        cfg6.server.admin_key = "prod_admin_secret_value_123456".into();
+        cfg6.chains.xmr.enabled = false;
+        cfg6.chains.eth.enabled = false;
+        cfg6.chains.bsc.enabled = false;
+        cfg6.chains.base.enabled = false;
+        cfg6.chains.arbitrum.enabled = false;
+        cfg6.chains.polygon.enabled = false;
+        cfg6.chains.tron.enabled = false;
+        cfg6.chains.sol.enabled = true;
+        cfg6.chains.sol.treasury_address = "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk".into();
+        cfg6.chains.sol.rpc_urls = vec!["https://api.mainnet-beta.solana.com".into()];
+        cfg6.server.cors_allowed_origins = vec!["https://pay.example.com".into()];
+        assert!(cfg6.validate().is_ok(), "clean mainnet config should validate");
+
+        let mut bad_cors = cfg6.clone();
+        bad_cors.server.cors_allowed_origins = vec!["*".into()];
+        assert!(bad_cors.validate().is_err());
+        bad_cors.server.cors_allowed_origins = vec!["null".into()];
+        assert!(bad_cors.validate().is_err());
+
+        let mut bad_rpc = cfg6.clone();
+        bad_rpc.chains.sol.rpc_urls = vec!["http://rpc.example.com".into()];
+        assert!(bad_rpc.validate().is_err());
+        bad_rpc.chains.sol.rpc_urls = vec!["http://127.0.0.1:8899".into()];
+        assert!(bad_rpc.validate().is_ok());
     }
 }

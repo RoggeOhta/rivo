@@ -1,4 +1,4 @@
-use crate::chains::{ChainAdapter, ChainHealth, TargetAllocationRequest};
+use crate::chains::{ChainAdapter, ChainHealth, CheckInvoicesReport, TargetAllocationRequest};
 use crate::config::{EvmChainConfig, default_amount_suffix_step};
 use crate::crypto::{build_evm_uri, derive_eth_address, eth_address_to_topic32};
 use crate::domain::{
@@ -99,10 +99,13 @@ impl EvmAdapter {
             .json(&body)
             .send()
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| crate::tx_signer::sanitize_reqwest_error(&e))?
             .error_for_status()
-            .map_err(|e| e.to_string())?;
-        let parsed: Value = resp.json().await.map_err(|e| e.to_string())?;
+            .map_err(|e| crate::tx_signer::sanitize_reqwest_error(&e))?;
+        let parsed: Value = resp
+            .json()
+            .await
+            .map_err(|e| crate::tx_signer::sanitize_reqwest_error(&e))?;
         let hex_id = parsed
             .get("result")
             .and_then(Value::as_str)
@@ -124,7 +127,8 @@ impl EvmAdapter {
             if let Err(e) = self.verify_endpoint_chain_id(url).await {
                 last_err = e;
                 if i + 1 < self.cfg.rpc_urls.len() {
-                    warn!(chain = %self.chain, method, url, error = %last_err, "evm rpc chainId check failed, failing over");
+                    let safe_url = crate::tx_signer::sanitize_url_for_log(url);
+                    warn!(chain = %self.chain, method, url = %safe_url, error = %last_err, "evm rpc chainId check failed, failing over");
                 }
                 continue;
             }
@@ -152,14 +156,15 @@ impl EvmAdapter {
                                 last_err = "empty rpc result".into();
                             }
                         }
-                        Err(e) => last_err = e.to_string(),
+                        Err(e) => last_err = crate::tx_signer::sanitize_reqwest_error(&e),
                     },
-                    Err(e) => last_err = e.to_string(),
+                    Err(e) => last_err = crate::tx_signer::sanitize_reqwest_error(&e),
                 },
-                Err(e) => last_err = e.to_string(),
+                Err(e) => last_err = crate::tx_signer::sanitize_reqwest_error(&e),
             }
             if i + 1 < self.cfg.rpc_urls.len() {
-                warn!(chain = %self.chain, method, url, error = %last_err, "evm rpc failed, failing over to next endpoint");
+                let safe_url = crate::tx_signer::sanitize_url_for_log(url);
+                warn!(chain = %self.chain, method, url = %safe_url, error = %last_err, "evm rpc failed, failing over to next endpoint");
             }
         }
         Err(ChainError::Transient(format!(
@@ -190,7 +195,7 @@ impl EvmAdapter {
                     return Ok((logs, end));
                 }
                 Err(e) => {
-                    let span = end.saturating_sub(from_block) + 1;
+                    let span = end.saturating_sub(from_block).saturating_add(1);
                     let msg = e.to_string();
                     if span > 1 && is_log_range_error(&msg) {
                         let reduced = (span / 2).max(1);
@@ -205,7 +210,7 @@ impl EvmAdapter {
                             error = %msg,
                             "evm eth_getLogs hit RPC range/size limit; adaptively shrinking log chunk size"
                         );
-                        end = from_block + reduced - 1;
+                        end = from_block.saturating_add(reduced.saturating_sub(1));
                         continue;
                     }
                     return Err(e);
@@ -352,18 +357,31 @@ impl ChainAdapter for EvmAdapter {
         &self,
         invoices: &[Invoice],
     ) -> Result<HashMap<String, Vec<ObservedTransfer>>, ChainError> {
-        let (obs, _) = self.check_invoices_checked(invoices).await?;
-        Ok(obs)
+        let report = self.check_invoices_detailed(invoices).await?;
+        Ok(report.observations)
     }
 
     async fn check_invoices_checked(
         &self,
         invoices: &[Invoice],
     ) -> Result<(HashMap<String, Vec<ObservedTransfer>>, HashSet<String>), ChainError> {
+        let report = self.check_invoices_detailed(invoices).await?;
+        Ok((report.observations, report.incomplete_ids))
+    }
+
+    async fn check_invoices_detailed(
+        &self,
+        invoices: &[Invoice],
+    ) -> Result<CheckInvoicesReport, ChainError> {
         let mut results: HashMap<String, Vec<ObservedTransfer>> = HashMap::new();
         let mut incomplete_ids: HashSet<String> = HashSet::new();
+        let mut scan_floor_heights: HashMap<String, u64> = HashMap::new();
         if invoices.is_empty() {
-            return Ok((results, incomplete_ids));
+            return Ok(CheckInvoicesReport {
+                observations: results,
+                incomplete_ids,
+                scan_floor_heights,
+            });
         }
 
         let tip = self.block_number().await?;
@@ -387,14 +405,14 @@ impl ChainAdapter for EvmAdapter {
             let mut topic_to_invoices: HashMap<String, Vec<&Invoice>> = HashMap::new();
             let mut topics_to: Vec<String> = Vec::with_capacity(invs.len());
             let mut oldest_created = now_ts;
-            for inv in invs {
+            for inv in &invs {
                 oldest_created = oldest_created.min(inv.created_at);
                 if let Ok(topic) = eth_address_to_topic32(&inv.watch_address) {
                     let entry = topic_to_invoices.entry(topic.clone()).or_default();
                     if entry.is_empty() {
                         topics_to.push(topic);
                     }
-                    entry.push(inv);
+                    entry.push(*inv);
                 }
             }
             if topics_to.is_empty() {
@@ -408,6 +426,9 @@ impl ChainAdapter for EvmAdapter {
             let needed_blocks = ((age_ms.saturating_mul(5) / (block_ms.saturating_mul(4))) + 32)
                 .clamp(64, max_lookback);
             let scan_start = tip.saturating_sub(needed_blocks);
+            for inv in &invs {
+                scan_floor_heights.insert(inv.id.clone(), scan_start);
+            }
             let mut block_ts_cache: HashMap<u64, i64> = HashMap::new();
 
             // Chunk topics_to into <= 100 addresses per call; iterate blocks per batch so adaptive shrinking in one batch never re-scans another batch
@@ -415,7 +436,9 @@ impl ChainAdapter for EvmAdapter {
                 let mut chunk_start = scan_start;
                 while chunk_start <= tip {
                     let chunk_size = self.current_log_chunk(now_ts);
-                    let planned_end = (chunk_start + chunk_size - 1).min(tip);
+                    let planned_end = chunk_start
+                        .saturating_add(chunk_size.saturating_sub(1))
+                        .min(tip);
                     let (logs, used_end) = self
                         .fetch_logs_adaptive(&contract, topic_batch, chunk_start, planned_end)
                         .await?;
@@ -447,11 +470,14 @@ impl ChainAdapter for EvmAdapter {
                             continue;
                         };
                         let confs = if tip >= block_num {
-                            tip - block_num + 1
+                            tip.saturating_sub(block_num).saturating_add(1)
                         } else {
                             0
                         };
-                        let log_idx = parse_hex_u64(&log.log_index).unwrap_or(0) as i64;
+                        let Ok(log_idx_u64) = parse_hex_u64(&log.log_index) else {
+                            continue;
+                        };
+                        let log_idx = log_idx_u64 as i64;
                         let canon_hash = log.transaction_hash.to_ascii_lowercase();
 
                         for inv in candidates {
@@ -581,7 +607,11 @@ impl ChainAdapter for EvmAdapter {
             }
         }
 
-        Ok((results, incomplete_ids))
+        Ok(CheckInvoicesReport {
+            observations: results,
+            incomplete_ids,
+            scan_floor_heights,
+        })
     }
 
     async fn verify_tx_for_invoice(
@@ -630,7 +660,7 @@ impl ChainAdapter for EvmAdapter {
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
         let confs = if tip >= blk_num {
-            tip - blk_num + 1
+            tip.saturating_sub(blk_num).saturating_add(1)
         } else {
             0
         };
@@ -682,7 +712,10 @@ impl ChainAdapter for EvmAdapter {
                 {
                     continue;
                 }
-                let log_idx = parse_hex_u64(&log.log_index).unwrap_or(0) as i64;
+                let Ok(log_idx_u64) = parse_hex_u64(&log.log_index) else {
+                    continue;
+                };
+                let log_idx = log_idx_u64 as i64;
                 matched.push(ObservedTransfer {
                     tx_hash: canon_hash.clone(),
                     output_index: log_idx,
@@ -717,29 +750,68 @@ impl ChainAdapter for EvmAdapter {
                     let safe_block =
                         tip.saturating_sub(invoice.required_confirmations.saturating_sub(1));
                     let safe_tag = format!("0x{safe_block:x}");
-                    let confirmed_bal = self.balance_at(&invoice.watch_address, &safe_tag).await?;
-                    let (bal_amount, bal_confs, bal_confirmed) = if confirmed_bal > 0 {
-                        (confirmed_bal, invoice.required_confirmations, true)
+                    let raw_confirmed_bal =
+                        self.balance_at(&invoice.watch_address, &safe_tag).await?;
+                    let confirmed_bal = if latest_bal > 0 {
+                        raw_confirmed_bal.min(latest_bal)
+                    } else {
+                        raw_confirmed_bal
+                    };
+                    let bal_hash = format!(
+                        "{}_balance:{}",
+                        self.chain.as_str(),
+                        invoice.watch_address.to_ascii_lowercase()
+                    );
+                    if confirmed_bal > 0 {
+                        matched.push(ObservedTransfer {
+                            tx_hash: bal_hash.clone(),
+                            output_index: 0,
+                            amount: AtomicAmount(confirmed_bal),
+                            block_height: Some(blk_num as i64),
+                            block_hash: blk_hash.clone(),
+                            confirmations: invoice.required_confirmations,
+                            is_confirmed: true,
+                            stealth_key: None,
+                        });
+                        // Mirror check_invoices_detailed: surface unconfirmed delta on output_index=1
+                        // so manual reconciliation never deletes an active unconfirmed top-up row.
+                        let unconfirmed_delta = latest_bal.saturating_sub(confirmed_bal);
+                        if unconfirmed_delta > 0 {
+                            matched.push(ObservedTransfer {
+                                tx_hash: bal_hash,
+                                output_index: 1,
+                                amount: AtomicAmount(unconfirmed_delta),
+                                block_height: Some(tip as i64),
+                                block_hash: None,
+                                confirmations: 1,
+                                is_confirmed: invoice.required_confirmations <= 1,
+                                stealth_key: None,
+                            });
+                        }
                     } else if latest_bal > 0 {
                         // confirmed_bal == 0 means current balance arrived after safe_block and is NOT confirmed yet
-                        (latest_bal, 1, invoice.required_confirmations <= 1)
+                        matched.push(ObservedTransfer {
+                            tx_hash: bal_hash,
+                            output_index: 0,
+                            amount: AtomicAmount(latest_bal),
+                            block_height: Some(blk_num as i64),
+                            block_hash: blk_hash,
+                            confirmations: 1,
+                            is_confirmed: invoice.required_confirmations <= 1,
+                            stealth_key: None,
+                        });
                     } else {
-                        (tx_value, confs, confs >= invoice.required_confirmations)
-                    };
-                    matched.push(ObservedTransfer {
-                        tx_hash: format!(
-                            "{}_balance:{}",
-                            self.chain.as_str(),
-                            invoice.watch_address.to_ascii_lowercase()
-                        ),
-                        output_index: 0,
-                        amount: AtomicAmount(bal_amount),
-                        block_height: Some(blk_num as i64),
-                        block_hash: blk_hash,
-                        confirmations: bal_confs,
-                        is_confirmed: bal_confirmed,
-                        stealth_key: None,
-                    });
+                        matched.push(ObservedTransfer {
+                            tx_hash: bal_hash,
+                            output_index: 0,
+                            amount: AtomicAmount(tx_value),
+                            block_height: Some(blk_num as i64),
+                            block_hash: blk_hash,
+                            confirmations: confs,
+                            is_confirmed: confs >= invoice.required_confirmations,
+                            stealth_key: None,
+                        });
+                    }
                 }
             }
         }

@@ -34,6 +34,15 @@ pub struct TargetAllocationRequest<'a> {
     pub watch_until: i64,
 }
 
+#[derive(Debug, Default)]
+pub struct CheckInvoicesReport {
+    pub observations: HashMap<String, Vec<ObservedTransfer>>,
+    pub incomplete_ids: HashSet<String>,
+    /// Lower block-height bound scanned for each invoice (when block-range scanning is used).
+    /// Confirmed payments strictly below this height are never falsely marked as `reorged`.
+    pub scan_floor_heights: HashMap<String, u64>,
+}
+
 #[async_trait]
 pub trait ChainAdapter: Send + Sync {
     async fn allocate_target(
@@ -57,6 +66,19 @@ pub trait ChainAdapter: Send + Sync {
     ) -> Result<(HashMap<String, Vec<ObservedTransfer>>, HashSet<String>), ChainError> {
         let obs = self.check_invoices(invoices).await?;
         Ok((obs, HashSet::new()))
+    }
+
+    /// Detailed batch check that also surfaces per-invoice `scan_floor_heights` for reorg safety.
+    async fn check_invoices_detailed(
+        &self,
+        invoices: &[Invoice],
+    ) -> Result<CheckInvoicesReport, ChainError> {
+        let (observations, incomplete_ids) = self.check_invoices_checked(invoices).await?;
+        Ok(CheckInvoicesReport {
+            observations,
+            incomplete_ids,
+            scan_floor_heights: HashMap::new(),
+        })
     }
 
     /// Manual exception reconciliation: verify on-chain by tx_hash that the tx credits the target invoice address

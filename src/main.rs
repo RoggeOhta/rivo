@@ -225,9 +225,11 @@ async fn run_server(config_path: PathBuf) -> Result<(), Box<dyn std::error::Erro
     let cfg = AppConfig::load(&config_path)?;
     let storage = Storage::connect(&cfg.server.db_path).await?;
 
-    // Single shared lightweight reqwest (rustls-tls) connection pool for RPCs & price feeds
+    // Single shared lightweight reqwest (rustls-tls) connection pool for RPCs & price feeds.
+    // Disable HTTP redirects to prevent custom-header (`TRON-PRO-API-KEY`) leakage and 3xx redirect SSRF.
     let http = Client::builder()
         .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(4)
         .user_agent(cfg.server.http_user_agent())
         .build()?;

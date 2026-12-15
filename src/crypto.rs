@@ -215,6 +215,11 @@ pub fn generate_sol_slip0010_pool(
         let idx = start_index
             .checked_add(offset)
             .ok_or_else(|| DomainError::Overflow("solana pool derivation index overflow".into()))?;
+        if idx >= 0x8000_0000 {
+            return Err(DomainError::Overflow(
+                "solana pool derivation index exceeds non-hardened 2^31-1 range".into(),
+            ));
+        }
         let key_bytes = Zeroizing::new(slip0010_derive_ed25519(&seed[..], &[44, 501, idx, 0])?);
         let signing = SigningKey::from_bytes(&key_bytes);
         let pubkey = bs58::encode(signing.verifying_key().as_bytes()).into_string();
@@ -371,5 +376,7 @@ mod tests {
         assert!(validate_sol_address(&pool1[0].1));
         // Standard test vector: Solana m/44'/501'/0'/0' public key for "abandon*11 about"
         assert_eq!(pool1[0].1, "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk");
+        // Hardened-bit aliasing index >= 2^31 must be rejected
+        assert!(generate_sol_slip0010_pool(Some(words), 0x8000_0000, 1).is_err());
     }
 }

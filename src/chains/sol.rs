@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::warn;
@@ -22,7 +22,36 @@ const MAX_SOL_TREASURY_PAGES: usize = 10;
 const MAX_SOL_DERIVED_PAGES: usize = 5;
 pub(crate) const SOL_MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 
-type FinalizedTxCache = HashMap<(String, String), Option<ObservedTransfer>>;
+type FinalizedTxCacheKey = (String, String, Option<String>);
+
+#[derive(Default)]
+struct FinalizedTxCache {
+    map: HashMap<FinalizedTxCacheKey, Option<(u128, i64)>>,
+    order: VecDeque<FinalizedTxCacheKey>,
+}
+
+impl FinalizedTxCache {
+    fn get(&self, key: &FinalizedTxCacheKey) -> Option<Option<(u128, i64)>> {
+        self.map.get(key).copied()
+    }
+
+    fn insert(&mut self, key: FinalizedTxCacheKey, val: Option<(u128, i64)>) {
+        if let std::collections::hash_map::Entry::Occupied(mut occ) = self.map.entry(key.clone()) {
+            occ.insert(val);
+            return;
+        }
+        while self.map.len() >= MAX_SOL_TX_CACHE {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                self.map.clear();
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+}
 
 pub struct SolAdapter {
     network: Network,
@@ -40,7 +69,7 @@ impl SolAdapter {
             network,
             cfg,
             http,
-            finalized_cache: Arc::new(RwLock::new(HashMap::new())),
+            finalized_cache: Arc::new(RwLock::new(FinalizedTxCache::default())),
             verified_urls: Arc::new(RwLock::new(HashSet::new())),
         }
     }
@@ -61,10 +90,13 @@ impl SolAdapter {
             .json(&body)
             .send()
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| crate::tx_signer::sanitize_reqwest_error(&e))?
             .error_for_status()
-            .map_err(|e| e.to_string())?;
-        let parsed: Value = resp.json().await.map_err(|e| e.to_string())?;
+            .map_err(|e| crate::tx_signer::sanitize_reqwest_error(&e))?;
+        let parsed: Value = resp
+            .json()
+            .await
+            .map_err(|e| crate::tx_signer::sanitize_reqwest_error(&e))?;
         let genesis = parsed
             .get("result")
             .and_then(Value::as_str)
@@ -89,7 +121,8 @@ impl SolAdapter {
             if let Err(e) = self.verify_endpoint_network(url).await {
                 last_err = e;
                 if i + 1 < self.cfg.rpc_urls.len() {
-                    warn!(chain = "sol", method, url, error = %last_err, "sol rpc network check failed, failing over");
+                    let safe_url = crate::tx_signer::sanitize_url_for_log(url);
+                    warn!(chain = "sol", method, url = %safe_url, error = %last_err, "sol rpc network check failed, failing over");
                 }
                 continue;
             }
@@ -117,14 +150,15 @@ impl SolAdapter {
                                 last_err = "empty sol rpc result".into();
                             }
                         }
-                        Err(e) => last_err = e.to_string(),
+                        Err(e) => last_err = crate::tx_signer::sanitize_reqwest_error(&e),
                     },
-                    Err(e) => last_err = e.to_string(),
+                    Err(e) => last_err = crate::tx_signer::sanitize_reqwest_error(&e),
                 },
-                Err(e) => last_err = e.to_string(),
+                Err(e) => last_err = crate::tx_signer::sanitize_reqwest_error(&e),
             }
             if i + 1 < self.cfg.rpc_urls.len() {
-                warn!(chain = "sol", method, url, error = %last_err, "sol rpc failed, failing over");
+                let safe_url = crate::tx_signer::sanitize_url_for_log(url);
+                warn!(chain = "sol", method, url = %safe_url, error = %last_err, "sol rpc failed, failing over");
             }
         }
         Err(ChainError::Transient(format!(
@@ -389,71 +423,75 @@ impl ChainAdapter for SolAdapter {
                 }
 
                 let is_finalized = sig.confirmation_status.as_deref() == Some("finalized");
-                let cache_key = (inv.id.clone(), sig.signature.clone());
-                if is_finalized
-                    && let Some(cached) = self.finalized_cache.read().await.get(&cache_key).cloned()
-                {
-                    if let Some(obs) = cached {
-                        transfers.push(obs);
-                    }
-                    continue;
-                }
-
-                let tx_val = if let Some(cached_tx) = tx_cache.get(&sig.signature) {
-                    cached_tx.clone()
-                } else {
-                    let fetched = self
-                        .rpc_call(
-                            "getTransaction",
-                            json!([
-                                sig.signature,
-                                {
-                                    "encoding": "jsonParsed",
-                                    "commitment": "confirmed",
-                                    "maxSupportedTransactionVersion": 0
-                                }
-                            ]),
-                        )
-                        .await?;
-                    tx_cache.insert(sig.signature.clone(), fetched.clone());
-                    fetched
-                };
-                if tx_val.is_null() {
-                    continue;
-                }
-
-                let (credited, output_index) = extract_sol_credit_with_index(
-                    &tx_val,
-                    &inv.deposit_address,
-                    inv.contract.as_deref(),
+                // Key finalized cache by `(sig, deposit_address, contract)` instead of `(inv.id, sig)` so
+                // N concurrent TreasuryAmount invoices sharing one treasury ATA store M entries (not N*M).
+                let cache_key = (
+                    sig.signature.clone(),
+                    inv.deposit_address.clone(),
+                    inv.contract.clone(),
                 );
-                let matches_amount = inv.address_mode != AddressMode::TreasuryAmount
-                    || credited == inv.expected_atomic.0;
-                let obs = if credited > 0 && matches_amount {
-                    Some(ObservedTransfer {
-                        tx_hash: sig.signature.clone(),
-                        output_index,
-                        amount: AtomicAmount(credited),
-                        block_height: Some(sig.slot as i64),
-                        block_hash: None,
-                        confirmations: if is_finalized { 1 } else { 0 },
-                        is_confirmed: is_finalized,
-                        stealth_key: None,
-                    })
+                let credit_opt = if is_finalized
+                    && let Some(cached) = self.finalized_cache.read().await.get(&cache_key)
+                {
+                    cached
                 } else {
-                    None
+                    let tx_val = if let Some(cached_tx) = tx_cache.get(&sig.signature) {
+                        cached_tx.clone()
+                    } else {
+                        let fetched = self
+                            .rpc_call(
+                                "getTransaction",
+                                json!([
+                                    sig.signature,
+                                    {
+                                        "encoding": "jsonParsed",
+                                        "commitment": "confirmed",
+                                        "maxSupportedTransactionVersion": 0
+                                    }
+                                ]),
+                            )
+                            .await?;
+                        tx_cache.insert(sig.signature.clone(), fetched.clone());
+                        fetched
+                    };
+                    if tx_val.is_null() {
+                        continue;
+                    }
+
+                    let (credited, output_index) = extract_sol_credit_with_index(
+                        &tx_val,
+                        &inv.deposit_address,
+                        inv.contract.as_deref(),
+                    );
+                    let extracted = if credited > 0 {
+                        Some((credited, output_index))
+                    } else {
+                        None
+                    };
+                    if is_finalized {
+                        self.finalized_cache
+                            .write()
+                            .await
+                            .insert(cache_key, extracted);
+                    }
+                    extracted
                 };
 
-                if is_finalized {
-                    let mut cache = self.finalized_cache.write().await;
-                    if cache.len() >= MAX_SOL_TX_CACHE {
-                        cache.clear();
+                if let Some((credited, output_index)) = credit_opt {
+                    let matches_amount = inv.address_mode != AddressMode::TreasuryAmount
+                        || credited == inv.expected_atomic.0;
+                    if matches_amount {
+                        transfers.push(ObservedTransfer {
+                            tx_hash: sig.signature.clone(),
+                            output_index,
+                            amount: AtomicAmount(credited),
+                            block_height: Some(sig.slot as i64),
+                            block_hash: None,
+                            confirmations: if is_finalized { 1 } else { 0 },
+                            is_confirmed: is_finalized,
+                            stealth_key: None,
+                        });
                     }
-                    cache.insert(cache_key, obs.clone());
-                }
-
-                if let Some(t) = obs {
-                    transfers.push(t);
                 }
             }
 
@@ -611,14 +649,19 @@ fn extract_sol_credit_with_index(
             let Some(i) = all_keys.iter().position(|k| *k == recipient_owner) else {
                 return (0, 0);
             };
-            let pre = meta
+            // Fail-closed: both preBalances[i] and postBalances[i] MUST be present valid u64 values
+            let Some(pre) = meta
                 .pointer(&format!("/preBalances/{i}"))
                 .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let post = meta
+            else {
+                return (0, 0);
+            };
+            let Some(post) = meta
                 .pointer(&format!("/postBalances/{i}"))
                 .and_then(Value::as_u64)
-                .unwrap_or(0);
+            else {
+                return (0, 0);
+            };
             (u128::from(post.saturating_sub(pre)), i as i64)
         }
         Some(mint_addr) => {
@@ -633,48 +676,50 @@ fn extract_sol_credit_with_index(
             let Some(ata_account_index) = all_keys.iter().position(|k| *k == expected_ata) else {
                 return (0, 0);
             };
-            let pre_list = meta
-                .get("preTokenBalances")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let post_list = meta
-                .get("postTokenBalances")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            // Fail-closed: require both preTokenBalances and postTokenBalances arrays to be present
+            let Some(pre_list) = meta.get("preTokenBalances").and_then(Value::as_array) else {
+                return (0, 0);
+            };
+            let Some(post_list) = meta.get("postTokenBalances").and_then(Value::as_array) else {
+                return (0, 0);
+            };
 
-            let sum_for = |entries: &[Value]| -> u128 {
-                entries
-                    .iter()
-                    .filter(|e| {
-                        if e.get("mint").and_then(Value::as_str) != Some(mint_addr)
-                            || e.get("owner").and_then(Value::as_str) != Some(recipient_owner)
-                        {
-                            return false;
-                        }
-                        if let Some(pid) = e.get("programId").and_then(Value::as_str)
-                            && pid != CLASSIC_SPL_TOKEN_PROGRAM
-                        {
-                            return false;
-                        }
-                        let Some(acct_idx) = e.get("accountIndex").and_then(Value::as_u64) else {
-                            return false;
-                        };
-                        let Some(&acct_pubkey) = all_keys.get(acct_idx as usize) else {
-                            return false;
-                        };
-                        acct_pubkey == expected_ata
-                    })
-                    .filter_map(|e| {
-                        e.pointer("/uiTokenAmount/amount")
-                            .and_then(Value::as_str)
-                            .and_then(|s| s.parse::<u128>().ok())
-                    })
-                    .sum()
+            let sum_for = |entries: &[Value]| -> Option<u128> {
+                let mut total = 0u128;
+                for e in entries {
+                    if e.get("mint").and_then(Value::as_str) != Some(mint_addr)
+                        || e.get("owner").and_then(Value::as_str) != Some(recipient_owner)
+                    {
+                        continue;
+                    }
+                    if let Some(pid) = e.get("programId").and_then(Value::as_str)
+                        && pid != CLASSIC_SPL_TOKEN_PROGRAM
+                    {
+                        continue;
+                    }
+                    let Some(acct_idx) = e.get("accountIndex").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let Some(&acct_pubkey) = all_keys.get(acct_idx as usize) else {
+                        continue;
+                    };
+                    if acct_pubkey != expected_ata {
+                        continue;
+                    }
+                    // Matching ATA balance entry MUST have a valid u128 amount; fail closed on malformed RPC data
+                    let amt = e
+                        .pointer("/uiTokenAmount/amount")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<u128>().ok())?;
+                    total = total.checked_add(amt)?;
+                }
+                Some(total)
+            };
+            let (Some(pre_sum), Some(post_sum)) = (sum_for(pre_list), sum_for(post_list)) else {
+                return (0, 0);
             };
             (
-                sum_for(&post_list).saturating_sub(sum_for(&pre_list)),
+                post_sum.saturating_sub(pre_sum),
                 ata_account_index as i64,
             )
         }
@@ -833,5 +878,78 @@ mod tests {
         assert_eq!(sigs[3].signature, "sig4");
 
         server.abort();
+    }
+
+    #[test]
+    fn round3_sol_fail_closed_balance_extraction() {
+        let owner = "9B5XszUGdMaxCZ7uSQhPzdks5ZQSmWxrmzCSvtJ6Ns6g";
+        let mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+        let ata = derive_solana_ata(owner, mint).unwrap();
+
+        // Missing preBalances for native SOL fails closed to (0, 0)
+        let missing_pre_sol = json!({
+            "transaction": { "message": { "accountKeys": [owner] } },
+            "meta": { "err": null, "postBalances": [5_000_000_000u64] }
+        });
+        assert_eq!(extract_sol_credit_with_index(&missing_pre_sol, owner, None), (0, 0));
+
+        // Missing preTokenBalances array for SPL fails closed to (0, 0)
+        let missing_pre_spl = json!({
+            "transaction": { "message": { "accountKeys": [owner, ata] } },
+            "meta": {
+                "err": null,
+                "postTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": mint,
+                    "owner": owner,
+                    "uiTokenAmount": { "amount": "1000000" }
+                }]
+            }
+        });
+        assert_eq!(
+            extract_sol_credit_with_index(&missing_pre_spl, owner, Some(mint)),
+            (0, 0)
+        );
+
+        // Malformed preTokenBalances amount fails closed to (0, 0) instead of treating pre=0
+        let malformed_pre_spl = json!({
+            "transaction": { "message": { "accountKeys": [owner, ata] } },
+            "meta": {
+                "err": null,
+                "preTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": mint,
+                    "owner": owner,
+                    "uiTokenAmount": { "amount": "NaN" }
+                }],
+                "postTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": mint,
+                    "owner": owner,
+                    "uiTokenAmount": { "amount": "1000000" }
+                }]
+            }
+        });
+        assert_eq!(
+            extract_sol_credit_with_index(&malformed_pre_spl, owner, Some(mint)),
+            (0, 0)
+        );
+
+        // Overflowing postTokenBalances fails closed to (0, 0) without panicking
+        let overflow_spl = json!({
+            "transaction": { "message": { "accountKeys": [owner, ata] } },
+            "meta": {
+                "err": null,
+                "preTokenBalances": [],
+                "postTokenBalances": [
+                    { "accountIndex": 1, "mint": mint, "owner": owner, "uiTokenAmount": { "amount": u128::MAX.to_string() } },
+                    { "accountIndex": 1, "mint": mint, "owner": owner, "uiTokenAmount": { "amount": "1" } }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_sol_credit_with_index(&overflow_spl, owner, Some(mint)),
+            (0, 0)
+        );
     }
 }
